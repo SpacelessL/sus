@@ -24,15 +24,15 @@ public:
 	using func_t = detail::save_type_t<Func>;
 
 	template<typename F, typename... A>
-	scope_guard(F &&func, A&&... args) : active_(true), func_(std::forward<F>(func)), args_(std::forward<A>(args)...) {}
+	scope_guard(F&& func, A&&... args) : active_(true), func_(std::forward<F>(func)), args_(std::forward<A>(args)...) {}
 	~scope_guard() { if (active_) std::apply(func_, std::forward<arg_tuple_t>(args_)); }
 	void dismiss() noexcept { active_ = false; }
 	void rehire() noexcept { active_ = true; }
 
-	scope_guard(const scope_guard &) = delete;
-	scope_guard &operator = (const scope_guard &) = delete;
+	scope_guard(const scope_guard&) = delete;
+	scope_guard& operator = (const scope_guard&) = delete;
 
-	scope_guard(scope_guard &&rhs) noexcept(std::is_nothrow_move_constructible_v<func_t> && std::is_nothrow_move_constructible_v<arg_tuple_t>)
+	scope_guard(scope_guard&& rhs) noexcept(std::is_nothrow_move_constructible_v<func_t> && std::is_nothrow_move_constructible_v<arg_tuple_t>)
 		: active_(rhs.active_), func_(std::move(rhs.func_)), args_(std::move(rhs.args_)) { rhs.active_ = false; }
 
 private:
@@ -45,7 +45,7 @@ template<bool Success, typename Func, typename... Args>
 class scope_guard_for_exception {
 public:
 	template<typename F, typename... A>
-	explicit scope_guard_for_exception(F &&func, A&&... args) : guard_(std::forward<F>(func), std::forward<A>(args)...) {
+	explicit scope_guard_for_exception(F&& func, A&&... args) : guard_(std::forward<F>(func), std::forward<A>(args)...) {
 		count_ = std::uncaught_exceptions();
 	}
 

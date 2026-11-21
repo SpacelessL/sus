@@ -6,19 +6,21 @@ namespace spaceless {
 
 class sub_progress_bar : public progress_bar {
 public:
-	sub_progress_bar(progress_bar *p, double weight) : p_(p), weight_(weight) {}
+	sub_progress_bar(progress_bar* p, double weight) : p_(p), owner_(p->weak_from_this().lock()), weight_(weight) {}
 	virtual bool cancelled() const override { return p_->cancelled(); }
 	virtual void cancel() override { p_->cancel(); }
 	virtual void set_range(double min, double max) override { min_ = min; max_ = max; }
 	virtual double min() const override { return min_; }
 	virtual double max() const override { return max_; }
 	virtual void add(double value) override { value_.fetch_add(value, std::memory_order_release); p_->add(value / (max_ - min_) * weight_); }
+	virtual void set(double value) override { add(value - value_.load(std::memory_order_acquire)); }
 	virtual double value() const override { return value_.load(std::memory_order_acquire); }
 	virtual void set_text(std::string text) override { p_->set_text(std::move(text)); }
 	virtual std::string_view text() const override { return p_->text(); }
 
 private:
-	progress_bar *p_;
+	progress_bar* p_;
+	std::shared_ptr<progress_bar> owner_; // keeps the parent alive if it's owned by a shared_ptr
 	double min_ = 0, max_ = 1, weight_ = 1;
 	std::atomic<double> value_;
 };
@@ -46,7 +48,7 @@ void progress_bar::try_update(double v) {
 	if (auto res = counter_.update(interval_); res) on_update(v, *res);
 }
 
-void progress_bar::on_update(double v, const time_rate_limited_counter<>::result &res) {
+void progress_bar::on_update(double v, const time_rate_limited_counter<>::result& res) {
 	auto t = std::chrono::duration_cast<std::chrono::duration<double>>(res.cur - res.last);
 	double d = last_value_.load(std::memory_order_acquire);
 	while (!last_value_.compare_exchange_weak(d, value(), std::memory_order_acq_rel, std::memory_order_acquire)) {}
@@ -72,6 +74,7 @@ progress_ptr logging_progress_bar::create(std::string text, double interval, log
 
 static std::string duration_to_text(std::chrono::duration<double> d, int num_units = 2) {
 	using namespace std::chrono;
+	if (!(std::abs(d.count()) < 1e30)) return "unknown"; // inf / nan / not representable below
 	if (d.count() < 0) return "-" + duration_to_text(-d, num_units);
 
 	if (num_units <= 0 || num_units > 11) num_units = 11;
@@ -79,7 +82,7 @@ static std::string duration_to_text(std::chrono::duration<double> d, int num_uni
 	std::string ret;
 	ret.reserve(num_units * 15);
 	int used = 0;
-	auto process = [&]<typename D>(const char *unit) {
+	auto process = [&]<typename D>(const char* unit) {
 		auto n = floor<D>(d);
 		d -= n;
 		constexpr bool is_second = std::is_same_v<D, seconds>;
@@ -109,7 +112,7 @@ static std::string duration_to_text(std::chrono::duration<double> d, int num_uni
 	return ret;
 }
 
-void logging_progress_bar::on_update(double v, const time_rate_limited_counter<>::result &res) {
+void logging_progress_bar::on_update(double v, const time_rate_limited_counter<>::result& res) {
 	progress_bar::on_update(v, res);
 
 	log_dispatcher ld(loc_);
@@ -117,7 +120,7 @@ void logging_progress_bar::on_update(double v, const time_rate_limited_counter<>
 	double r = max() - min();
 	ld.log(level_, "{} :\n\t{:g} / {:g} ({:.2f}%), {:.2e}/s\n"
 		"\tElapsed:   {}\n\tRemaining: {}"
-		, text(), v, r, v / r * 100, speed()
+		, text(), v - min(), r, (v - min()) / r * 100, speed()
 		, duration_to_text(elapsed()), duration_to_text(std::chrono::duration<double>(eta)));
 }
 

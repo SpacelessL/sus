@@ -5,8 +5,14 @@
 #include <source_location>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <format>
-#include <queue>
+#include <memory>
+#include <iterator>
+#include <charconv>
+#include <utility>
+#include <cstdint>
+#include <ctime>
 
 #include "debug.hpp"
 #include "rate_limit.hpp"
@@ -20,7 +26,7 @@ struct log_record;
 
 class logger {
 public:
-	virtual void log(const log_record &record) noexcept = 0;
+	virtual void log(const log_record& record) noexcept = 0;
 	virtual void flush() noexcept {}
 	virtual ~logger() = default;
 };
@@ -63,7 +69,8 @@ public:
 	static void set_level(log_level l) noexcept;
 	static log_level level() noexcept;
 	static void register_logger(std::unique_ptr<logger> lg);
-	static void register_wrapper_logger(std::unique_ptr<logger> lg);
+	// sync loggers are called on the logging thread before the record is queued
+	static void register_sync_logger(std::unique_ptr<logger> lg);
 	static void log(log_record record) noexcept;
 	static void flush() noexcept;
 };
@@ -74,17 +81,26 @@ struct is_bit_flags<logging::init_option::flag> : std::true_type {};
 class log_dispatcher {
 public:
 	struct proxy {
-		proxy(log_dispatcher *d, log_level l) noexcept : dispatcher(d), level(l) {}
-		log_dispatcher *dispatcher;
+		proxy(log_dispatcher* d, log_level l) noexcept : dispatcher(d), level(l) {}
+		// the record moves along with the proxy, so only the last one logs it
+		proxy(proxy&& rhs) noexcept
+			: dispatcher(std::exchange(rhs.dispatcher, nullptr)), level(rhs.level), message(std::move(rhs.message)) {}
+		proxy& operator = (proxy&&) = delete;
+		// everything appended to one proxy goes into a single record, LOG(info); logs an empty one
+		~proxy() { if (dispatcher) dispatcher->dispatch(level, std::move(message)); }
+
+		log_dispatcher* dispatcher;
 		log_level level;
+		std::string message;
 
 		template<typename ...Args>
-		proxy &operator () (const std::format_string<Args...> &fmt, Args &&...vars) {
-			dispatcher->log(level, fmt, std::forward<Args>(vars)...);
-			return *this;
+		proxy&& operator () (const std::format_string<Args...>& fmt, Args&&... vars) {
+			if (!dispatcher || logging::level() > level) return std::move(*this);
+			std::format_to(std::back_inserter(message), fmt, std::forward<Args>(vars)...);
+			return std::move(*this);
 		}
 
-		proxy &operator << (auto &&arg) {
+		proxy&& operator << (auto&& arg) {
 			return operator()("{}", arg);
 		}
 	};
@@ -95,18 +111,23 @@ public:
 	proxy get_proxy(log_level level) noexcept { return { this, level }; }
 
 	template<typename ...Args>
-	void log(log_level level, const std::format_string<Args...> &fmt, Args &&...vars) {
+	void log(log_level level, const std::format_string<Args...>& fmt, Args&&... vars) {
+		if (logging::level() > level) return;
+		dispatch(level, std::format(fmt, std::forward<Args>(vars)...));
+	}
+
+private:
+	void dispatch(log_level level, std::string message) {
 		if (logging::level() > level) return;
 		log_record record;
 		record.level = level;
 		record.time = std::chrono::system_clock::now();
 		record.thread_id = std::this_thread::get_id();
 		record.source_location = source_location_;
-		record.message = std::format(fmt, std::forward<Args>(vars)...);
+		record.message = std::move(message);
 		logging::log(std::move(record));
 	}
 
-private:
 	std::source_location source_location_;
 };
 
@@ -119,8 +140,8 @@ private:
 #define SUS_DETAIL_LOG_IF_IMPL(lvl, cond, ...) \
 uint8_t(::spaceless::log_level::lvl) < SUS_LOG_LEVEL || ::spaceless::log_level::lvl < ::spaceless::logging::level() || !(cond) \
 	|| ![] noexcept { \
-		static ::spaceless::time_rate_limited_counter<> _log_guard_ ## __LINE__; \
-		return ::spaceless::rate_limit_guard(&_log_guard_ ## __LINE__); \
+		static ::spaceless::time_rate_limited_counter<> log_guard; \
+		return ::spaceless::rate_limit_guard(&log_guard); \
 	}() FOR_EACH(SUS_DETAIL_LOG_ADD_DOT, __VA_ARGS__).tick() ? ::spaceless::log_dispatcher::proxy(nullptr, ::spaceless::log_level::critical) \
 	: ::spaceless::log_dispatcher(std::source_location::current()).get_proxy(::spaceless::log_level::lvl)
 
@@ -141,7 +162,7 @@ template<>
 struct std::formatter<spaceless::log_record> {
 	bool color = false, line_break = true, source = true, message = true;
 	template<class ParseContext>
-	[[nodiscard]] constexpr auto parse(ParseContext &ctx) {
+	[[nodiscard]] constexpr auto parse(ParseContext& ctx) {
 		auto it = ctx.begin();
 		for (; it != ctx.end() && *it != '}'; ++it) {
 			switch (*it) {
@@ -155,7 +176,7 @@ struct std::formatter<spaceless::log_record> {
 		return it;
 	}
 	template<class FmtContext>
-	FmtContext::iterator format(const spaceless::log_record &record, FmtContext &ctx) const {
+	FmtContext::iterator format(const spaceless::log_record& record, FmtContext& ctx) const {
 		std::string_view level;
 		std::string_view color_begin, color_end = "\033[0m", loc_color_begin = "\033[90m";
 		switch (record.level) {
@@ -167,7 +188,7 @@ struct std::formatter<spaceless::log_record> {
 			default: level = "U";
 		}
 		if (!color) color_begin = loc_color_begin = color_end = "";
-		const auto &loc = record.source_location;
+		const auto& loc = record.source_location;
 
 		auto out = ctx.out();
 
@@ -219,13 +240,15 @@ struct std::formatter<spaceless::log_record> {
 						auto in_time_t = system_clock::to_time_t(tp_sec);
 						auto ms = static_cast<int>(duration_cast<milliseconds>(record.time - tp_sec).count());
 
-						if (std::strftime(buffer, sizeof(buffer), ":%F %T", ::spaceless::localtime_safe(&in_time_t)))
+						auto local = ::spaceless::localtime_safe(&in_time_t);
+
+						if (local && std::strftime(buffer, sizeof(buffer), ":%F %T", local))
 							write_sv(buffer);
 
 						write_ch('.');
 						out = std::format_to(out, "{:03}", ms);
 
-						if (std::strftime(buffer, sizeof(buffer), " %Ez", ::spaceless::localtime_safe(&in_time_t)))
+						if (local && std::strftime(buffer, sizeof(buffer), " %z", local))
 							write_sv(buffer);
 					}
 					write_ch(' ');

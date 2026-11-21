@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <new>
@@ -21,15 +23,15 @@ public:
 	
 	~mpsc_queue() { while (try_dequeue()); }
 
-	mpsc_queue(const mpsc_queue &) = delete;
-	mpsc_queue& operator=(const mpsc_queue &) = delete;
-	mpsc_queue(mpsc_queue &&) = delete;
-	mpsc_queue& operator=(mpsc_queue &&) = delete;
+	mpsc_queue(const mpsc_queue&) = delete;
+	mpsc_queue& operator=(const mpsc_queue&) = delete;
+	mpsc_queue(mpsc_queue&&) = delete;
+	mpsc_queue& operator=(mpsc_queue&&) = delete;
 
 	template<typename ...Args>
-	void enqueue(Args &&...args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+	void enqueue(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
 		size_t pos = tail_.fetch_add(1, std::memory_order_relaxed), seq;
-		Slot &slot = slots_[pos & mask_];
+		Slot& slot = slots_[pos & mask_];
 
 		while ((seq = slot.sequence.load(std::memory_order_acquire)) != pos)
 			slot.sequence.wait(seq, std::memory_order_acquire);
@@ -38,7 +40,7 @@ public:
 	}
 
 	std::optional<T> try_dequeue() noexcept(std::is_nothrow_move_constructible_v<T>) {
-		Slot &slot = slots_[head_ & mask_];
+		Slot& slot = slots_[head_ & mask_];
 
 		if (slot.sequence.load(std::memory_order_acquire) != head_ + 1) return std::nullopt;
 
@@ -59,25 +61,25 @@ private:
 		std::atomic_size_t sequence{ 0 };
 		alignas(T) std::array<std::byte, sizeof(T)> storage{};
 
-		T *data() noexcept {
-			return std::launder(reinterpret_cast<T *>(storage.data()));
+		T* data() noexcept {
+			return std::launder(reinterpret_cast<T*>(storage.data()));
 		}
 
-		const T *data() const noexcept {
-			return std::launder(reinterpret_cast<const T *>(storage.data()));
+		const T* data() const noexcept {
+			return std::launder(reinterpret_cast<const T*>(storage.data()));
 		}
 
 		template<typename ...Args>
-		void emplace(size_t seq, Args &&...args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
-			std::construct_at(reinterpret_cast<T *>(storage.data()), std::forward<Args>(args)...);
+		void emplace(size_t seq, Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+			std::construct_at(reinterpret_cast<T*>(storage.data()), std::forward<Args>(args)...);
 			sequence.store(seq, std::memory_order_release);
-			sequence.notify_one();
+			sequence.notify_all();
 		}
 
 		void reset(size_t seq) noexcept {
 			std::destroy_at(data());
 			sequence.store(seq, std::memory_order_release);
-			sequence.notify_one();
+			sequence.notify_all();
 		}
 	};
 

@@ -13,7 +13,7 @@
 
 namespace spaceless {
 
-static void exception_fallback(const char *source, const char *exception, const char *reason, const log_record &record) {
+static void exception_fallback(const char* source, const char* exception, const char* reason, const log_record& record) {
 	(void)std::fputs(source, stderr);
 	(void)std::fputs(" has exception because of ", stderr);
 	(void)std::fputs(exception, stderr);
@@ -23,7 +23,7 @@ static void exception_fallback(const char *source, const char *exception, const 
 	(void)std::fputs(record.message.c_str(), stderr);
 }
 
-static const char *to_string(std::ios_base::iostate state) {
+static const char* to_string(std::ios_base::iostate state) {
 	switch (state) {
 	case std::ios_base::goodbit: return "goodbit";
 	case std::ios_base::badbit: return "badbit";
@@ -34,16 +34,21 @@ static const char *to_string(std::ios_base::iostate state) {
 }
 
 #define SUS_LOGGER_CATCH_EXCEPTIONS(source) \
-	catch (const std::bad_alloc &e) { exception_fallback(source, "bad_alloc", e.what(), record); } \
-	catch (const std::format_error &e) { exception_fallback(source, "format_error", e.what(), record); } \
-	catch (const std::exception &e) { exception_fallback(source, "exception", e.what(), record); } \
+	catch (const std::bad_alloc& e) { exception_fallback(source, "bad_alloc", e.what(), record); } \
+	catch (const std::format_error& e) { exception_fallback(source, "format_error", e.what(), record); } \
+	catch (const std::exception& e) { exception_fallback(source, "exception", e.what(), record); } \
 	catch (...) { exception_fallback(source, "unknown_exception", "none", record); }
+
+namespace {
+static thread_local bool t_is_logger_thread = false;
+}
 
 class logger_manager {
 public:
 	logger_manager() : mpsc_queue_(128) {
 		to_be_logged_.reserve(128);
 		thread_ = std::jthread([&](std::stop_token stop) {
+			t_is_logger_thread = true;
 
 			stop_watch<> timer;
 			auto sleep = [&] {
@@ -53,35 +58,33 @@ public:
 				else {
 					std::unique_lock lock(flush_cv_mutex_);
 					flush_cv_.wait_for(lock, 1ms, [&] {
-						return need_flush_.load(std::memory_order_acquire) || stop.stop_requested();
+						return flush_requested() || stop.stop_requested();
 					});
 				}
 			};
 			while (!stop.stop_requested()) {
 				if (send_all())
 					timer.reset();
-				if (need_flush_.load(std::memory_order_acquire) || flush_counter_.update(5)) {
-					send_all();
+				if (flush_requested() || flush_counter_.update(5)) {
 					flush();
 					flush_counter_.force_update();
 				}
 
 				sleep();
 			}
-			send_all();
 			flush();
 		});
 	}
 
 	void await_flush() {
-		static std::mutex mutex;
-		std::lock_guard guard(mutex);
+		// the logger thread can't wait for itself
+		if (t_is_logger_thread) return;
 
-		need_flush_.store(true, std::memory_order_release);
-		flush_cv_.notify_one();
 		std::unique_lock lock(flush_cv_mutex_);
+		uint64_t target = flush_requested_.fetch_add(1, std::memory_order_release) + 1;
+		flush_cv_.notify_all();
 		flush_cv_.wait(lock, [&] {
-			return !need_flush_.load(std::memory_order_acquire);
+			return flush_done_.load(std::memory_order_acquire) >= target;
 		});
 	}
 
@@ -90,19 +93,24 @@ public:
 		loggers_.emplace_back(std::move(lg));
 	}
 
-	void register_wrapper_logger(std::unique_ptr<logger> lg) {
-		wrapper_loggers_.emplace_back(std::move(lg));
+	void register_sync_logger(std::unique_ptr<logger> lg) {
+		std::lock_guard guard(sync_log_mutex_);
+		sync_loggers_.emplace_back(std::move(lg));
+		has_sync_loggers_.store(true, std::memory_order_release);
 	}
 
 	void append(log_record record) noexcept {
-		for (auto &&lg : wrapper_loggers_)
-			lg->log(record);
+		if (has_sync_loggers_.load(std::memory_order_acquire)) {
+			std::lock_guard guard(sync_log_mutex_);
+			for (auto&& lg : sync_loggers_)
+				lg->log(record);
+		}
 		mpsc_queue_.enqueue(std::move(record));
 	}
 
 	~logger_manager() {
 		thread_.request_stop();
-		flush_cv_.notify_one();
+		flush_cv_.notify_all();
 		if (thread_.joinable())
 			thread_.join();
 		flush();
@@ -117,8 +125,8 @@ private:
 		}
 		if (!to_be_logged_.empty()) {
 			std::lock_guard log_guard(log_mutex_);
-			for (auto &&record : to_be_logged_)
-				for (auto &&logger : loggers_)
+			for (auto&& record : to_be_logged_)
+				for (auto&& logger : loggers_)
 					logger->log(record);
 			to_be_logged_.clear();
 			return true;
@@ -126,20 +134,32 @@ private:
 		return false;
 	}
 
-	void flush() noexcept {
-		{
-			std::lock_guard guard(log_mutex_);
-			for (auto &&logger : loggers_)
-				logger->flush();
-		}
-		need_flush_.store(false, std::memory_order_release);
-		flush_cv_.notify_one();
+	[[nodiscard]] bool flush_requested() const noexcept {
+		return flush_requested_.load(std::memory_order_acquire) != flush_done_.load(std::memory_order_acquire);
 	}
 
-	std::vector<std::unique_ptr<logger>> loggers_, wrapper_loggers_;
-	std::mutex log_mutex_, flush_cv_mutex_;
+	void flush() noexcept {
+		// every record queued before this request is sent by the send_all() below
+		uint64_t requested = flush_requested_.load(std::memory_order_acquire);
+		send_all();
+		{
+			std::lock_guard guard(log_mutex_);
+			for (auto&& logger : loggers_)
+				logger->flush();
+		}
+		{
+			std::lock_guard guard(flush_cv_mutex_);
+			flush_done_.store(requested, std::memory_order_release);
+		}
+		flush_cv_.notify_all();
+	}
+
+	std::vector<std::unique_ptr<logger>> loggers_, sync_loggers_;
+	std::mutex log_mutex_, sync_log_mutex_, flush_cv_mutex_;
 	std::condition_variable flush_cv_;
-	std::atomic_bool need_flush_ = false;
+	std::atomic_bool has_sync_loggers_ = false;
+	// flush_requested_ is only modified under flush_cv_mutex_, flush_done_ only by the logger thread under flush_cv_mutex_
+	std::atomic_uint64_t flush_requested_ = 0, flush_done_ = 0;
 	std::jthread thread_;
 
 	std::vector<log_record> to_be_logged_;
@@ -148,16 +168,16 @@ private:
 };
 
 namespace {
-static logger_manager &get_logger_manager() {
+static logger_manager& get_logger_manager() {
 	static logger_manager g_manager;
 	return g_manager;
 }
-static log_level g_level = log_level::info;
+static std::atomic<log_level> g_level = log_level::info;
 }
 
 class terminal_logger : public logger {
 public:
-	void log(const log_record &record) noexcept override {
+	void log(const log_record& record) noexcept override {
 		try {
 			auto x = std::format("{:c}", record);
 			std::printf("%s\n", x.c_str());
@@ -175,7 +195,7 @@ public:
 	file_logger(std::filesystem::path filename) : filename_(std::move(filename)) { advance(); }
 	bool valid() const noexcept { return file_.is_open(); }
 
-	void log(const log_record &record) noexcept override {
+	void log(const log_record& record) noexcept override {
 		try {
 			if (!file_) {
 				exception_fallback("file_logger", "io_error before output", to_string(file_.rdstate()), record);
@@ -209,7 +229,14 @@ void logging::init(std::string_view program, init_option option) {
 	if (contains_all(option.flags, init_option::flag::use_default_console_logger))
 		register_logger(std::make_unique<terminal_logger>());
 	if (contains_all(option.flags, init_option::flag::use_default_file_logger)) {
-		auto filename = std::format("{}_{:%C%y%m%d-%H%M%S}", program, std::chrono::system_clock::now());
+		using namespace std::chrono;
+		auto now = system_clock::now();
+		auto now_sec = floor<seconds>(now);
+		auto in_time_t = system_clock::to_time_t(now_sec);
+		char buffer[32] = "";
+		if (auto local = localtime_safe(&in_time_t))
+			(void)std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", local);
+		auto filename = std::format("{}_{}.{:03}", program, buffer, duration_cast<milliseconds>(now - now_sec).count());
 		auto fl = std::make_unique<file_logger>(filename);
 		if (!fl->valid())
 			LOG(error)("Create file logger {} failed.", filename);
@@ -220,19 +247,19 @@ void logging::init(std::string_view program, init_option option) {
 }
 
 void logging::set_level(log_level l) noexcept {
-	g_level = l;
+	g_level.store(l, std::memory_order_relaxed);
 }
 
 log_level logging::level() noexcept {
-	return g_level;
+	return g_level.load(std::memory_order_relaxed);
 }
 
 void logging::register_logger(std::unique_ptr<logger> lg) {
 	get_logger_manager().register_logger(std::move(lg));
 }
 
-void logging::register_wrapper_logger(std::unique_ptr<logger> lg) {
-	get_logger_manager().register_wrapper_logger(std::move(lg));
+void logging::register_sync_logger(std::unique_ptr<logger> lg) {
+	get_logger_manager().register_sync_logger(std::move(lg));
 }
 
 void logging::log(log_record record) noexcept {

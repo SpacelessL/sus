@@ -22,7 +22,8 @@ public:
 	[[nodiscard]] std::optional<result> update(int64_t cur, int64_t interval) noexcept {
 		int64_t last = last_.load(std::memory_order_acquire);
 
-		do { if (last > cur - interval) return std::nullopt; }
+		// cur can be older than last when racing with other threads, a zero interval must never block because of that
+		do { if (last > cur - interval) { if (interval > 0) return std::nullopt; cur = last; break; } }
 		while (!last_.compare_exchange_weak(last, cur, std::memory_order_acq_rel, std::memory_order_acquire));
 
 		return result{ .index = n_.fetch_add(1, std::memory_order_release) + 1, .last = last, .cur = cur };
@@ -43,7 +44,7 @@ public:
 	using result = rate_limit_result<typename clock::time_point>;
 
 	template<typename Duration>
-	[[nodiscard]] auto update(const Duration &d) noexcept requires(!std::convertible_to<Duration, double>) {
+	[[nodiscard]] auto update(const Duration& d) noexcept requires(!std::convertible_to<Duration, double>) {
 		return update(std::chrono::duration_cast<std::chrono::duration<double>>(d).count());
 	}
 	[[nodiscard]] std::optional<result> update(std::chrono::duration<double> interval) noexcept {
@@ -57,7 +58,7 @@ public:
 		return update(std::chrono::duration<double>{ interval_seconds });
 	}
 	std::optional<result> force_update() noexcept { return update(0); }
-	[[nodiscard]] static typename clock::time_point current() { return std::chrono::steady_clock::now(); }
+	[[nodiscard]] static typename clock::time_point current() { return clock::now(); }
 private:
 	rate_limited_counter counter_;
 };
@@ -67,16 +68,16 @@ class rate_limit_guard {
 public:
 	using clock = Clock;
 
-	rate_limit_guard(time_rate_limited_counter<Clock> *counter) noexcept : counter_(counter) { ASSERT(counter); }
+	rate_limit_guard(time_rate_limited_counter<Clock>* counter) : counter_(counter) { ASSERT(counter); }
 
-	rate_limit_guard &first(int n) noexcept { first_ = n; return *this; }
-	rate_limit_guard &every(int n) noexcept { ASSERT(n > 0, "Interval needs to be greater than zero", n); n_ = n; return *this; }
-	rate_limit_guard &interval(std::chrono::duration<double> d) noexcept {
+	rate_limit_guard& first(int n) noexcept { first_ = n; return *this; }
+	rate_limit_guard& every(int n) { ASSERT(n > 0, "Interval needs to be greater than zero", n); n_ = n; return *this; }
+	rate_limit_guard& interval(std::chrono::duration<double> d) {
 		ASSERT(d >= std::chrono::duration<double>::zero(), "Interval needs to be greater than or equal to zero", d);
 		interval_ = d;
 		return *this;
 	}
-	rate_limit_guard &interval(double seconds) noexcept { return interval(std::chrono::duration<double>{ seconds }); }
+	rate_limit_guard& interval(double seconds) { return interval(std::chrono::duration<double>{ seconds }); }
 
 	[[nodiscard]] bool tick() const noexcept {
 		auto n = counter_->update(interval_);
@@ -85,7 +86,7 @@ public:
 	}
 
 private:
-	time_rate_limited_counter<Clock> *counter_;
+	time_rate_limited_counter<Clock>* counter_;
 	int64_t first_ = -1, n_ = 1;
 	std::chrono::duration<double> interval_{ 0 };
 };

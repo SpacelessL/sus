@@ -13,7 +13,7 @@
 #define FOR_EACH_HELPER(macro, a1, ...) macro(a1) __VA_OPT__(FOR_EACH_AGAIN PARENS (macro, __VA_ARGS__))
 #define FOR_EACH_AGAIN() FOR_EACH_HELPER
 
-#define OVERLOADED(...) [&](auto &&...args) -> decltype(auto) { return (__VA_ARGS__)(std::forward<decltype(args)>(args)...); }
+#define OVERLOADED(...) [&](auto&&... args) -> decltype(auto) { return (__VA_ARGS__)(std::forward<decltype(args)>(args)...); }
 
 #define FIRST_ONLY(x, ...) x
 #define FIRST_IGNORED(x, ...) __VA_ARGS__

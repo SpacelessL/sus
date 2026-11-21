@@ -20,7 +20,7 @@ I[thread_id] :2026-01-01 01:01:02.501 +0000 file.cpp(11:3)]: 3.14
 LOG(ERROR, every(10)) << x;  // every 10th call
 LOG_IF(WARNING, x == y, first(3))("{}, {}", SHOW(x), SHOW(y));  // only if x == y, first 3 times
 DLOG(DEBUG, interval(2), first(10))("");  // debug-only, at most 10 logs, at least 2s apart
-DLOG_IF(FATAL, x + y != 0)("Wrong!") << x + y;  // debug-only, conditional
+DLOG_IF(CRITICAL, x + y != 0)("Wrong!") << x + y;  // debug-only, conditional, a single record
 ```
 ```cpp
 // expensive_function() is NOT evaluated when:
@@ -73,7 +73,7 @@ Stacktrace:
 
 - Progress bar
 ```cpp
-auto p = logging_progress_bar::create("test", interval(3));
+auto p = logging_progress_bar::create("test", 3);
 p->set_range(1000000);
 for (int i = 0; i < 1000000; ++i) {
     std::this_thread::sleep_for(1ms);

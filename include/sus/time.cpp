@@ -1,8 +1,10 @@
 #include "time.hpp"
 
+#include <mutex>
+
 namespace spaceless {
 
-std::tm *gmtime_safe(const time_t *timer) {
+std::tm* gmtime_safe(const time_t* timer) {
 	thread_local std::tm ret;
 #if defined(_WIN32)
 	return ::gmtime_s(&ret, timer) ? nullptr : &ret;
@@ -21,7 +23,7 @@ std::tm *gmtime_safe(const time_t *timer) {
 #endif
 }
 
-std::tm *localtime_safe(const time_t *timer) {
+std::tm* localtime_safe(const time_t* timer) {
 	thread_local std::tm ret;
 #if defined(_WIN32)
 	return ::localtime_s(&ret, timer) ? nullptr : &ret;

@@ -22,8 +22,8 @@ struct string_literal {
 	template<size_t I> requires(I < N)
 	constexpr char get() const noexcept { return value[I]; }
 	constexpr char operator [] (size_t idx) const { return value[idx]; }
-	constexpr auto operator <=> (const string_literal &) const noexcept = default;
-	constexpr bool operator == (const string_literal &) const noexcept = default;
+	constexpr auto operator <=> (const string_literal&) const noexcept = default;
+	constexpr bool operator == (const string_literal&) const noexcept = default;
 };
 
 template<size_t N>

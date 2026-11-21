@@ -12,15 +12,15 @@ public:
 
 	template<std::ranges::input_range Range>
 	requires std::is_nothrow_convertible_v<std::ranges::range_value_t<Range>, T>
-	constexpr explicit accumulator(Range &&range) noexcept : accumulator() { for (auto &&x : range) add(x); }
+	constexpr explicit accumulator(Range&& range) noexcept : accumulator() { for (auto&& x : range) add(x); }
 
-	constexpr accumulator(const accumulator &) noexcept = default;
-	constexpr accumulator(accumulator &&) noexcept = default;
-	constexpr accumulator &operator = (const accumulator &) noexcept = default;
-	constexpr accumulator &operator = (accumulator &&) noexcept = default;
+	constexpr accumulator(const accumulator&) noexcept = default;
+	constexpr accumulator(accumulator&&) noexcept = default;
+	constexpr accumulator& operator = (const accumulator&) noexcept = default;
+	constexpr accumulator& operator = (accumulator&&) noexcept = default;
 
-	constexpr accumulator &operator += (T x) noexcept { add(x); return *this; }
-	constexpr accumulator &operator -= (T x) noexcept { return *this += -x; }
+	constexpr accumulator& operator += (T x) noexcept { add(x); return *this; }
+	constexpr accumulator& operator -= (T x) noexcept { return *this += -x; }
 
 	[[nodiscard]] constexpr operator T() const noexcept { return sum_ + comp_; }
 
@@ -39,9 +39,9 @@ private:
 };
 
 template<std::ranges::input_range Range>
-accumulator(Range &&) -> accumulator<std::remove_cv_t<std::ranges::range_value_t<Range>>>;
+accumulator(Range&&) -> accumulator<std::remove_cv_t<std::ranges::range_value_t<Range>>>;
 
-[[nodiscard]] constexpr auto squared(const auto &t) noexcept(noexcept(t * t)) { return t * t; }
-[[nodiscard]] constexpr auto cubed(const auto &t) noexcept(noexcept(t * t * t)) { return t * t * t; }
+[[nodiscard]] constexpr auto squared(const auto& t) noexcept(noexcept(t * t)) { return t * t; }
+[[nodiscard]] constexpr auto cubed(const auto& t) noexcept(noexcept(t * t * t)) { return t * t * t; }
 
 }

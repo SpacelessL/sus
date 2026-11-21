@@ -24,11 +24,11 @@ template<BitFlags T>
 constexpr T operator ^ (T lhs, T rhs) noexcept { return T(std::to_underlying(lhs) ^ std::to_underlying(rhs)); }
 
 template<BitFlags T>
-constexpr T &operator &= (T &lhs, T rhs) noexcept { return lhs = lhs & rhs; }
+constexpr T& operator &= (T& lhs, T rhs) noexcept { return lhs = lhs & rhs; }
 template<BitFlags T>
-constexpr T &operator |= (T &lhs, T rhs) noexcept { return lhs = lhs | rhs; }
+constexpr T& operator |= (T& lhs, T rhs) noexcept { return lhs = lhs | rhs; }
 template<BitFlags T>
-constexpr T &operator ^= (T &lhs, T rhs) noexcept { return lhs = lhs ^ rhs; }
+constexpr T& operator ^= (T& lhs, T rhs) noexcept { return lhs = lhs ^ rhs; }
 
 template<BitFlags T>
 constexpr bool contains_all(T t, T option) noexcept { return (t & option) == option; }

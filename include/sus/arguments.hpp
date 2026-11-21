@@ -11,11 +11,11 @@ public:
 	arguments_manager(int argc, char **argv);
 
 	template<typename T>
-	[[nodiscard]] T *get(std::string_view name) noexcept {
+	[[nodiscard]] T* get(std::string_view name) noexcept {
 		return std::any_cast<T>(get_any(name));
 	}
 
-	[[nodiscard]] std::any *get_any(std::string_view name) noexcept {
+	[[nodiscard]] std::any* get_any(std::string_view name) noexcept {
 		auto p = get_item(name);
 		return p ? &p->value : nullptr;
 	}
@@ -26,7 +26,7 @@ private:
 		std::string_view desc;
 	};
 
-	item *get_item(std::string_view name) noexcept {
+	item* get_item(std::string_view name) noexcept {
 		if (auto it = values_.find(name); it != values_.end())
 			return &it->second;
 		return nullptr;

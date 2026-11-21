@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+#include <stdexcept>
 #include <format>
 #include <stacktrace>
 #include <source_location>
@@ -11,11 +13,11 @@ namespace spaceless {
 struct assert_error : std::runtime_error {
 	std::stacktrace trace;
 	std::source_location loc;
-	assert_error(const std::string &err_msg, std::stacktrace trace, std::source_location loc) : std::runtime_error(err_msg), trace(std::move(trace)), loc(std::move(loc)) {}
+	assert_error(const std::string& err_msg, std::stacktrace trace, std::source_location loc) : std::runtime_error(err_msg), trace(std::move(trace)), loc(std::move(loc)) {}
 };
 
 namespace detail {
-std::string get_error_reason(std::string_view reason, auto &&...args) { return (std::format("{}{}", reason, sizeof...(args) ? "\n\twherein:" : "") + ... + args); }
+std::string get_error_reason(std::string_view reason, auto&&... args) { return (std::format("{}{}", reason, sizeof...(args) ? "\n\twherein:" : "") + ... + args); }
 [[noreturn]] void report_error(std::string_view assertion, std::string_view reason = "", std::stacktrace trace = std::stacktrace::current(), std::source_location loc = std::source_location::current());
 }
 
@@ -27,8 +29,8 @@ std::string get_error_reason(std::string_view reason, auto &&...args) { return (
 #define SUS_DETAIL_ASSERT_IMPL(assertion, value, ...) \
 do { \
 	if (!(value)) [[unlikely]] \
-		detail::report_error(assertion \
-			__VA_OPT__(, detail::get_error_reason(FIRST_ONLY(__VA_ARGS__) SUS_DETAIL_SHOW_ARGS(FIRST_IGNORED(__VA_ARGS__))))); \
+		::spaceless::detail::report_error(assertion \
+			__VA_OPT__(, ::spaceless::detail::get_error_reason(FIRST_ONLY(__VA_ARGS__) SUS_DETAIL_SHOW_ARGS(FIRST_IGNORED(__VA_ARGS__))))); \
 } while (false)
 
 #ifdef SUS_DISABLE_DEBUG_MESSAGES

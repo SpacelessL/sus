@@ -7,11 +7,11 @@ using namespace spaceless;
 
 namespace {
 
-static void multi_thread(auto &&func) {
+static void multi_thread(auto&& func) {
 	std::vector<std::jthread> threads;
 	for (int i = 0; i < 8; i++)
 		threads.emplace_back([&] { func(); });
-	for (auto &&t : threads)
+	for (auto&& t : threads)
 		t.join();
 }
 
@@ -48,19 +48,19 @@ static void use_assert() {
 	int x = -1, y = 2;
 	try {
 		ASSERT(x > y);
-	} catch (const assert_error &) {}
+	} catch (const assert_error&) {}
 	try {
 		ASSERT(x > y, "x should be bigger than y");
-	} catch (const assert_error &) {}
+	} catch (const assert_error&) {}
 	try {
 		ASSERT(x > y, "x should be bigger than y! What are they?", x, y, x > y);
-	} catch (const assert_error &) {}
+	} catch (const assert_error&) {}
 	try {
 		UNREACHABLE("WTF");
-	} catch (const assert_error &) {}
+	} catch (const assert_error&) {}
 	try {
 		UNIMPLEMENTED("Hello", x);
-	} catch (const assert_error &) {}
+	} catch (const assert_error&) {}
 	auto time_consuming = [] { LOG(error)("I should never be called!"); return 1; };
 	ASSERT(x < y, "My bad, x should be smaller than y", x, y, time_consuming());
 }
@@ -96,7 +96,7 @@ static void test_empty_logging() {
 			for (int i = 0; i < kNumLogs / kT; i++)
 				LOG(info)("T{} {}", id, i);
 		});
-	for (auto &&t : threads)
+	for (auto&& t : threads)
 		t.join();
 }
 

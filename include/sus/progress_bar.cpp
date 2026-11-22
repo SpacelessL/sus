@@ -20,7 +20,7 @@ public:
 
 private:
 	progress_bar* p_;
-	std::shared_ptr<progress_bar> owner_; // keeps the parent alive if it's owned by a shared_ptr
+	std::shared_ptr<progress_bar> owner_;
 	double min_ = 0, max_ = 1, weight_ = 1;
 	std::atomic<double> value_;
 };
@@ -74,7 +74,7 @@ progress_ptr logging_progress_bar::create(std::string text, double interval, log
 
 static std::string duration_to_text(std::chrono::duration<double> d, int num_units = 2) {
 	using namespace std::chrono;
-	if (!(std::abs(d.count()) < 1e30)) return "unknown"; // inf / nan / not representable below
+	if (!(std::abs(d.count()) < 1e30)) return "unknown";
 	if (d.count() < 0) return "-" + duration_to_text(-d, num_units);
 
 	if (num_units <= 0 || num_units > 11) num_units = 11;

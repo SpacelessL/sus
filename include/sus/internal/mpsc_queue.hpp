@@ -40,19 +40,31 @@ public:
 	}
 
 	std::optional<T> try_dequeue() noexcept(std::is_nothrow_move_constructible_v<T>) {
-		Slot& slot = slots_[head_ & mask_];
+		size_t h = head_.load(std::memory_order_relaxed);
+		Slot& slot = slots_[h & mask_];
 
-		if (slot.sequence.load(std::memory_order_acquire) != head_ + 1) return std::nullopt;
+		if (slot.sequence.load(std::memory_order_acquire) != h + 1) return std::nullopt;
 
 		std::optional<T> result(std::move(*slot.data()));
-		slot.reset(head_++ + capacity_);
+		head_.store(h + 1, std::memory_order_release);
+		slot.reset(h + capacity_);
 
 		return result;
 	}
 
+	void for_each_pending(auto&& fn) const noexcept {
+		size_t h = head_.load(std::memory_order_acquire);
+		for (size_t i = 0; i < capacity_; ++i) {
+			size_t pos = h + i;
+			const Slot& slot = slots_[pos & mask_];
+			if (slot.sequence.load(std::memory_order_acquire) != pos + 1) break;
+			fn(*slot.data());
+		}
+	}
+
 	bool approximate_empty() const noexcept { return !approximate_size(); }
 	bool approximate_full() const noexcept { return approximate_size() >= capacity_; }
-	size_t approximate_size() const noexcept { return tail_.load(std::memory_order_acquire) - head_; }
+	size_t approximate_size() const noexcept { return tail_.load(std::memory_order_acquire) - head_.load(std::memory_order_acquire); }
 	size_t capacity() const noexcept { return capacity_; }
 
 private:
@@ -84,7 +96,7 @@ private:
 	};
 
 	alignas(std::hardware_destructive_interference_size) std::atomic_size_t tail_{ 0 };
-	alignas(std::hardware_destructive_interference_size) size_t head_{ 0 };
+	alignas(std::hardware_destructive_interference_size) std::atomic_size_t head_{ 0 };
 
 	const size_t capacity_;
 	const size_t mask_;

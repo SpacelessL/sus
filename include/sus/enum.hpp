@@ -13,22 +13,26 @@ inline constexpr bool is_bit_flags_v = is_bit_flags<T>::value;
 template<typename T>
 concept BitFlags = is_bit_flags_v<T> && std::is_enum_v<T>;
 
-template<BitFlags T>
+}
+
+template<spaceless::BitFlags T>
 constexpr T operator ~ (T lhs) noexcept { return T(~std::to_underlying(lhs)); }
 
-template<BitFlags T>
+template<spaceless::BitFlags T>
 constexpr T operator & (T lhs, T rhs) noexcept { return T(std::to_underlying(lhs) & std::to_underlying(rhs)); }
-template<BitFlags T>
+template<spaceless::BitFlags T>
 constexpr T operator | (T lhs, T rhs) noexcept { return T(std::to_underlying(lhs) | std::to_underlying(rhs)); }
-template<BitFlags T>
+template<spaceless::BitFlags T>
 constexpr T operator ^ (T lhs, T rhs) noexcept { return T(std::to_underlying(lhs) ^ std::to_underlying(rhs)); }
 
-template<BitFlags T>
+template<spaceless::BitFlags T>
 constexpr T& operator &= (T& lhs, T rhs) noexcept { return lhs = lhs & rhs; }
-template<BitFlags T>
+template<spaceless::BitFlags T>
 constexpr T& operator |= (T& lhs, T rhs) noexcept { return lhs = lhs | rhs; }
-template<BitFlags T>
+template<spaceless::BitFlags T>
 constexpr T& operator ^= (T& lhs, T rhs) noexcept { return lhs = lhs ^ rhs; }
+
+namespace spaceless {
 
 template<BitFlags T>
 constexpr bool contains_all(T t, T option) noexcept { return (t & option) == option; }

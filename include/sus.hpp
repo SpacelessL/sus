@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sus/logging.hpp"
+#include "sus/crash_handler.hpp"
 #include "sus/benchmark.hpp"
 #include "sus/debug.hpp"
 #include "sus/macro.hpp"
@@ -17,8 +18,9 @@ namespace spaceless {
 
 struct init_option {
 	logging::init_option logging_option;
+	crash_handler::init_option crash_option;
 };
 
-void init(int argc, char **argv, init_option option = {});
+void init(int argc, char** argv, init_option option = {});
 
 }

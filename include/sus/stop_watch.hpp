@@ -50,7 +50,7 @@ struct stop_watch_no_logging {
 struct stop_watch_logging {
 	std::string name;
 	log_level level;
-	std::source_location source_location; // where the stop watch is created, used when it's destroyed
+	std::source_location source_location;
 
 	stop_watch_logging(std::string name, log_level level, std::source_location source_location)
 		: name(std::move(name)), level(level), source_location(std::move(source_location)) {}

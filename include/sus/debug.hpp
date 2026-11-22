@@ -39,6 +39,10 @@ do { \
 #define ASSERT(value, ...) SUS_DETAIL_ASSERT_IMPL("ASSERT(" #value ") failed", value, __VA_ARGS__)
 #endif
 
+#if defined(NDEBUG) && !defined(SUS_ENABLE_DEBUG_MACROS) && !defined(SUS_DISABLE_DEBUG_MACROS)
+#define SUS_DISABLE_DEBUG_MACROS
+#endif
+
 #ifdef SUS_DISABLE_DEBUG_MACROS
 #define DASSERT(...) ((void)0)
 #else

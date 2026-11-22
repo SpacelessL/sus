@@ -37,12 +37,20 @@ enum class log_level : uint8_t {
 	warning = 3,
 	error = 4,
 	critical = 5,
-	DEBUG = debug,
-	INFO = info,
-	WARNING = warning,
-	ERROR = error,
-	CRITICAL = critical,
 };
+
+namespace detail {
+inline constexpr log_level log_level_debug = log_level::debug;
+inline constexpr log_level log_level_info = log_level::info;
+inline constexpr log_level log_level_warning = log_level::warning;
+inline constexpr log_level log_level_error = log_level::error;
+inline constexpr log_level log_level_critical = log_level::critical;
+inline constexpr log_level log_level_DEBUG = log_level::debug;
+inline constexpr log_level log_level_INFO = log_level::info;
+inline constexpr log_level log_level_WARNING = log_level::warning;
+inline constexpr log_level log_level_ERROR = log_level::error;
+inline constexpr log_level log_level_CRITICAL = log_level::critical;
+}
 
 struct log_record {
 	log_level level = log_level::info;
@@ -69,10 +77,11 @@ public:
 	static void set_level(log_level l) noexcept;
 	static log_level level() noexcept;
 	static void register_logger(std::unique_ptr<logger> lg);
-	// sync loggers are called on the logging thread before the record is queued
 	static void register_sync_logger(std::unique_ptr<logger> lg);
 	static void log(log_record record) noexcept;
 	static void flush() noexcept;
+	static void emergency_flush() noexcept;
+	static void emergency_write(std::string_view message) noexcept;
 };
 
 template<>
@@ -82,11 +91,9 @@ class log_dispatcher {
 public:
 	struct proxy {
 		proxy(log_dispatcher* d, log_level l) noexcept : dispatcher(d), level(l) {}
-		// the record moves along with the proxy, so only the last one logs it
 		proxy(proxy&& rhs) noexcept
 			: dispatcher(std::exchange(rhs.dispatcher, nullptr)), level(rhs.level), message(std::move(rhs.message)) {}
 		proxy& operator = (proxy&&) = delete;
-		// everything appended to one proxy goes into a single record, LOG(info); logs an empty one
 		~proxy() { if (dispatcher) dispatcher->dispatch(level, std::move(message)); }
 
 		log_dispatcher* dispatcher;
@@ -138,22 +145,22 @@ private:
 #endif
 
 #define SUS_DETAIL_LOG_IF_IMPL(lvl, cond, ...) \
-uint8_t(::spaceless::log_level::lvl) < SUS_LOG_LEVEL || ::spaceless::log_level::lvl < ::spaceless::logging::level() || !(cond) \
+uint8_t(lvl) < SUS_LOG_LEVEL || (lvl) < ::spaceless::logging::level() || !(cond) \
 	|| ![] noexcept { \
 		static ::spaceless::time_rate_limited_counter<> log_guard; \
 		return ::spaceless::rate_limit_guard(&log_guard); \
 	}() FOR_EACH(SUS_DETAIL_LOG_ADD_DOT, __VA_ARGS__).tick() ? ::spaceless::log_dispatcher::proxy(nullptr, ::spaceless::log_level::critical) \
-	: ::spaceless::log_dispatcher(std::source_location::current()).get_proxy(::spaceless::log_level::lvl)
+	: ::spaceless::log_dispatcher(std::source_location::current()).get_proxy(lvl)
 
-#define LOG_IF(lvl, cond, ...) SUS_DETAIL_LOG_IF_IMPL(lvl, cond, __VA_ARGS__)
-#define LOG(lvl, ...) LOG_IF(lvl, true, __VA_ARGS__)
+#define LOG_IF(lvl, cond, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, cond, __VA_ARGS__)
+#define LOG(lvl, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, true, __VA_ARGS__)
 
 #ifdef SUS_DISABLE_DEBUG_MACROS
-#define DLOG_IF(lvl, ...) LOG_IF(lvl, false)
-#define DLOG(lvl, ...) LOG_IF(lvl, false)
+#define DLOG_IF(lvl, ...) ::spaceless::log_dispatcher::proxy(nullptr, ::spaceless::log_level::critical)
+#define DLOG(lvl, ...) ::spaceless::log_dispatcher::proxy(nullptr, ::spaceless::log_level::critical)
 #else
-#define DLOG_IF(lvl, cond, ...) LOG_IF(lvl, cond, __VA_ARGS__)
-#define DLOG(lvl, ...) LOG_IF(lvl, true, __VA_ARGS__)
+#define DLOG_IF(lvl, cond, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, cond, __VA_ARGS__)
+#define DLOG(lvl, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, true, __VA_ARGS__)
 #endif
 
 }

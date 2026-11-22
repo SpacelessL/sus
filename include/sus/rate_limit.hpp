@@ -5,6 +5,8 @@
 #include <limits>
 #include <optional>
 #include <cstdint>
+#include <cmath>
+#include <algorithm>
 
 #include "debug.hpp"
 
@@ -22,9 +24,13 @@ public:
 	[[nodiscard]] std::optional<result> update(int64_t cur, int64_t interval) noexcept {
 		int64_t last = last_.load(std::memory_order_acquire);
 
-		// cur can be older than last when racing with other threads, a zero interval must never block because of that
-		do { if (last > cur - interval) { if (interval > 0) return std::nullopt; cur = last; break; } }
-		while (!last_.compare_exchange_weak(last, cur, std::memory_order_acq_rel, std::memory_order_acquire));
+		do {
+			if (last != std::numeric_limits<int64_t>::lowest() && cur - last < interval) {
+				if (interval > 0) return std::nullopt;
+				cur = last;
+				break;
+			}
+		} while (!last_.compare_exchange_weak(last, cur, std::memory_order_acq_rel, std::memory_order_acquire));
 
 		return result{ .index = n_.fetch_add(1, std::memory_order_release) + 1, .last = last, .cur = cur };
 	}
@@ -58,9 +64,50 @@ public:
 		return update(std::chrono::duration<double>{ interval_seconds });
 	}
 	std::optional<result> force_update() noexcept { return update(0); }
+	[[nodiscard]] int64_t count() const noexcept { return counter_.current(); }
+	void reset() noexcept { counter_.reset(); }
 	[[nodiscard]] static typename clock::time_point current() { return clock::now(); }
 private:
 	rate_limited_counter counter_;
+};
+
+template<typename Clock = std::chrono::steady_clock>
+class exponential_rate_limiter {
+public:
+	using clock = Clock;
+	using duration = std::chrono::duration<double>;
+	using result = rate_limit_result<typename clock::time_point>;
+
+	exponential_rate_limiter(double initial_seconds = 1.0, double factor = 2.0, double max_seconds = 60.0)
+		: initial_(initial_seconds), factor_(factor), max_(max_seconds) {
+		ASSERT(initial_seconds >= 0 && factor >= 1.0 && max_seconds >= initial_seconds
+			, "Invalid exponential_rate_limiter parameters", initial_seconds, factor, max_seconds);
+	}
+
+	template<typename D1, typename D2>
+	exponential_rate_limiter(const D1& initial, double factor, const D2& max_interval)
+		requires(!std::convertible_to<D1, double> && !std::convertible_to<D2, double>)
+		: exponential_rate_limiter(
+			std::chrono::duration_cast<duration>(initial).count(),
+			factor,
+			std::chrono::duration_cast<duration>(max_interval).count()) {}
+
+	[[nodiscard]] std::optional<result> update() noexcept {
+		return counter_.update(current_interval());
+	}
+
+	void reset() noexcept { counter_.reset(); }
+	[[nodiscard]] int64_t count() const noexcept { return counter_.count(); }
+
+	[[nodiscard]] duration current_interval() const noexcept {
+		int64_t n = counter_.count();
+		if (n == 0 || initial_ == 0.0) return duration{ 0 };
+		return duration{ std::min(max_, initial_ * std::pow(factor_, static_cast<double>(n - 1))) };
+	}
+
+private:
+	time_rate_limited_counter<Clock> counter_;
+	double initial_, factor_, max_;
 };
 
 template<typename Clock = std::chrono::steady_clock>

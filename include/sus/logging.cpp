@@ -3,20 +3,6 @@
 #include <mutex>
 #include <cstdio>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#include <cerrno>
-#endif
-
 #include "logging.hpp"
 
 #include "stop_watch.hpp"
@@ -47,63 +33,7 @@ namespace {
 static thread_local bool t_is_logger_thread = false;
 static std::atomic_bool g_crashing = false;
 static std::atomic<logger_manager*> g_manager_ptr = nullptr;
-#if defined(_WIN32)
-static std::atomic<void*> g_emergency_file = nullptr;
-#else
-static std::atomic<int> g_emergency_file = -1;
-#endif
-
-static bool raw_write_all(
-#if defined(_WIN32)
-	void* handle,
-#else
-	int fd,
-#endif
-	const char* data, size_t size) noexcept {
-#if defined(_WIN32)
-	if (!handle || handle == INVALID_HANDLE_VALUE) return false;
-	while (size > 0) {
-		DWORD chunk = size > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<DWORD>(size);
-		DWORD written = 0;
-		if (!::WriteFile(handle, data, chunk, &written, nullptr) || written == 0)
-			return false;
-		data += written;
-		size -= written;
-	}
-	return true;
-#else
-	if (fd < 0) return false;
-	while (size > 0) {
-		ssize_t written = ::write(fd, data, size);
-		if (written < 0) {
-			if (errno == EINTR) continue;
-			return false;
-		}
-		if (written == 0) return false;
-		data += written;
-		size -= static_cast<size_t>(written);
-	}
-	return true;
-#endif
-}
-
-static void raw_write_stderr(const char* data, size_t size) noexcept {
-#if defined(_WIN32)
-	(void)raw_write_all(::GetStdHandle(STD_ERROR_HANDLE), data, size);
-#else
-	(void)raw_write_all(STDERR_FILENO, data, size);
-#endif
-}
-
-static void raw_sync_emergency_file() noexcept {
-#if defined(_WIN32)
-	if (void* h = g_emergency_file.load(std::memory_order_acquire); h && h != INVALID_HANDLE_VALUE)
-		(void)::FlushFileBuffers(h);
-#else
-	if (int fd = g_emergency_file.load(std::memory_order_acquire); fd >= 0)
-		(void)::fsync(fd);
-#endif
-}
+static std::atomic<io::native_handle_t> g_emergency_file = io::invalid_handle;
 
 static const char* level_tag(log_level level) noexcept {
 	switch (level) {
@@ -190,7 +120,8 @@ public:
 		if (has_sync_loggers_.load(std::memory_order_acquire)) {
 			std::lock_guard guard(sync_log_mutex_);
 			for (auto&& lg : sync_loggers_)
-				lg->log(record);
+				if (lg->should_log(record.level))
+					lg->log(record);
 		}
 		mpsc_queue_.enqueue(std::move(record));
 	}
@@ -209,7 +140,7 @@ public:
 				logging::emergency_write("\n");
 			});
 		}
-		raw_sync_emergency_file();
+		io::raw_sync(g_emergency_file.load(std::memory_order_acquire));
 	}
 
 	~logger_manager() {
@@ -242,7 +173,8 @@ private:
 			std::lock_guard log_guard(log_mutex_);
 			for (auto&& record : to_be_logged_)
 				for (auto&& logger : loggers_)
-					logger->log(record);
+					if (logger->should_log(record.level))
+						logger->log(record);
 			to_be_logged_.clear();
 			res.sent = true;
 		}
@@ -292,9 +224,11 @@ static std::atomic<log_level> g_level = log_level::info;
 
 class terminal_logger : public logger {
 public:
+	terminal_logger() : use_color_(io::is_stdout_tty()) {}
+
 	void log(const log_record& record) noexcept override {
 		try {
-			auto x = std::format("{:c}", record);
+			auto x = use_color_ ? std::format("{:c}", record) : std::format("{}", record);
 			std::printf("%s\n", x.c_str());
 		}
 		SUS_LOGGER_CATCH_EXCEPTIONS("terminal_logger")
@@ -302,105 +236,46 @@ public:
 	void flush() noexcept override {
 		(void)std::fflush(stdout);
 	}
+
+private:
+	bool use_color_ = false;
 };
 
 class file_logger : public logger {
 public:
-	static constexpr size_t kMaxFileSize = 100'000'000;
-
-	file_logger(std::filesystem::path filename) : filename_(std::move(filename)), retry_limiter_(1.0, 2.0, 60.0) {
-		advance();
+	explicit file_logger(std::filesystem::path filename) : writer_(std::move(filename)) {
+		publish_handle();
 	}
+
 	~file_logger() override {
-		close_file();
+		auto cur = writer_.native_handle();
+		if (cur != io::invalid_handle)
+			g_emergency_file.compare_exchange_strong(cur, io::invalid_handle, std::memory_order_acq_rel);
 	}
 
-	bool valid() const noexcept {
-#if defined(_WIN32)
-		return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
-#else
-		return fd_ >= 0;
-#endif
-	}
+	bool valid() const noexcept { return writer_.valid(); }
 
 	void log(const log_record& record) noexcept override {
 		try {
-			if (!valid()) {
-				if (retry_limiter_.update())
-					advance();
-				if (!valid()) {
-					exception_fallback("file_logger", "io_error", "file not open", record);
-					return;
-				}
-			}
 			auto s = std::format("{:f}\n", record);
-#if defined(_WIN32)
-			bool ok = raw_write_all(handle_, s.data(), s.size());
-#else
-			bool ok = raw_write_all(fd_, s.data(), s.size());
-#endif
-			if (!ok) {
-				close_file();
+			auto r = writer_.write(io::as_bytes(s));
+			publish_handle();
+			if (!r)
 				exception_fallback("file_logger", "io_error", "write failed", record);
-				return;
-			}
-			retry_limiter_.reset();
-			if ((p_ += s.length()) >= kMaxFileSize)
-				advance();
 		}
 		SUS_LOGGER_CATCH_EXCEPTIONS("file_logger")
 	}
 
+	void flush() noexcept override {
+		(void)writer_.flush();
+	}
+
 private:
-	void close_file() noexcept {
-#if defined(_WIN32)
-		if (valid()) {
-			void* cur = handle_;
-			g_emergency_file.compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel);
-			::CloseHandle(handle_);
-			handle_ = nullptr;
-		}
-#else
-		if (valid()) {
-			int cur = fd_;
-			g_emergency_file.compare_exchange_strong(cur, -1, std::memory_order_acq_rel);
-			::close(fd_);
-			fd_ = -1;
-		}
-#endif
+	void publish_handle() noexcept {
+		g_emergency_file.store(writer_.native_handle(), std::memory_order_release);
 	}
 
-	void advance() {
-		auto f = filename_;
-		f += std::format(".{}.log", index_);
-		close_file();
-#if defined(_WIN32)
-		handle_ = ::CreateFileW(f.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-		if (handle_ == INVALID_HANDLE_VALUE)
-			handle_ = nullptr;
-		if (valid()) {
-			++index_;
-			g_emergency_file.store(handle_, std::memory_order_release);
-		}
-#else
-		fd_ = ::open(f.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-		if (valid()) {
-			++index_;
-			g_emergency_file.store(fd_, std::memory_order_release);
-		}
-#endif
-		p_ = 0;
-	}
-
-	int index_ = 0;
-	size_t p_ = 0;
-	std::filesystem::path filename_;
-	exponential_rate_limiter<> retry_limiter_;
-#if defined(_WIN32)
-	void* handle_ = nullptr;
-#else
-	int fd_ = -1;
-#endif
+	io::rotating_file_writer writer_;
 };
 
 void logging::init(std::string_view program, init_option option) {
@@ -459,21 +334,16 @@ int emergency_file_fd() noexcept {
 
 void logging::emergency_write(std::string_view message) noexcept {
 	if (message.empty()) return;
-	raw_write_stderr(message.data(), message.size());
-#if defined(_WIN32)
-	if (void* h = g_emergency_file.load(std::memory_order_acquire); h && h != INVALID_HANDLE_VALUE)
-		(void)raw_write_all(h, message.data(), message.size());
-#else
-	if (int fd = g_emergency_file.load(std::memory_order_acquire); fd >= 0)
-		(void)raw_write_all(fd, message.data(), message.size());
-#endif
+	io::raw_write_stderr(message.data(), message.size());
+	if (auto h = g_emergency_file.load(std::memory_order_acquire); h != io::invalid_handle)
+		(void)io::raw_write_all(h, message.data(), message.size());
 }
 
 void logging::emergency_flush() noexcept {
 	if (auto* mgr = g_manager_ptr.load(std::memory_order_acquire))
 		mgr->emergency_drain();
 	else
-		raw_sync_emergency_file();
+		io::raw_sync(g_emergency_file.load(std::memory_order_acquire));
 }
 
 }

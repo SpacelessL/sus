@@ -4,6 +4,8 @@ add_library(sus
 	sus/arguments.cpp
 	sus/misc.hpp
 	sus/benchmark.hpp
+	sus/io.hpp
+	sus/io.cpp
 	sus/logging.hpp
 	sus/logging.cpp
 	sus/crash_handler.hpp
@@ -28,7 +30,7 @@ target_include_directories(sus PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 	target_link_libraries(sus PUBLIC stdc++exp)
 	if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-		target_compile_options(sus PUBLIC -freflection)
+		target_compile_options(sus PUBLIC -std=c++26 -freflection)
 	endif()
 elseif(MSVC)
 	target_compile_options(sus PUBLIC /Zc:preprocessor)

@@ -71,14 +71,13 @@ public:
 	}
 
 	result<std::byte*> reserve(size_t n) {
-		size_t old_size = data_.size();
-		if (data_.capacity() - old_size < n)
-			data_.reserve(old_size + n);
-		return data_.data() + old_size;
+		reserved_base_ = data_.size();
+		data_.resize(reserved_base_ + n);
+		return data_.data() + reserved_base_;
 	}
 
 	void advance(size_t n) noexcept {
-		data_.resize(data_.size() + n);
+		data_.resize(reserved_base_ + n);
 	}
 
 	status flush() noexcept { return {}; }
@@ -91,6 +90,7 @@ public:
 
 private:
 	std::vector<std::byte> data_;
+	size_t reserved_base_ = 0;
 };
 
 class string_writer {
@@ -105,14 +105,13 @@ public:
 	}
 
 	result<std::byte*> reserve(size_t n) {
-		size_t old_size = data_.size();
-		if (data_.capacity() - old_size < n)
-			data_.reserve(old_size + n);
-		return reinterpret_cast<std::byte*>(data_.data() + old_size);
+		reserved_base_ = data_.size();
+		data_.resize(reserved_base_ + n);
+		return reinterpret_cast<std::byte*>(data_.data() + reserved_base_);
 	}
 
 	void advance(size_t n) noexcept {
-		data_.resize(data_.size() + n);
+		data_.resize(reserved_base_ + n);
 	}
 
 	status flush() noexcept { return {}; }
@@ -125,6 +124,7 @@ public:
 
 private:
 	std::string data_;
+	size_t reserved_base_ = 0;
 };
 
 class span_reader {

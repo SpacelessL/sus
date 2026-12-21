@@ -14,6 +14,7 @@
 #include "sus/scope_guard.hpp"
 #include "sus/stop_watch.hpp"
 #include "sus/enum.hpp"
+#include "sus/serialize.hpp"
 
 namespace spaceless {
 

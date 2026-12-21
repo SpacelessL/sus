@@ -13,6 +13,13 @@ add_library(sus
 	sus/debug.hpp
 	sus/debug.cpp
 	sus/enum.hpp
+	sus/serialize.hpp
+	sus/serialize/core.hpp
+	sus/serialize/schema.hpp
+	sus/serialize/binary.hpp
+	sus/serialize/json.hpp
+	sus/serialize/text.hpp
+	sus/serialize/pipeline.hpp
 	sus/macro.hpp
 	sus/math.hpp
 	sus/stop_watch.hpp

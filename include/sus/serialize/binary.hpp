@@ -1,0 +1,593 @@
+#pragma once
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <ranges>
+#include <span>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "core.hpp"
+#include "schema.hpp"
+
+namespace spaceless::ser {
+
+struct binary_options {
+	bool embed_schema = false;
+	size_t max_allocation_bytes = 256ull << 20;
+};
+
+namespace detail {
+
+inline constexpr std::array<std::byte, 4> kBinaryMagic = {
+	std::byte('S'), std::byte('U'), std::byte('S'), std::byte('B')
+};
+inline constexpr uint8_t kBinaryVersion = 1;
+inline constexpr uint8_t kBinaryFlagSchema = 1 << 0;
+
+template<typename T>
+constexpr T to_little_endian(T v) noexcept {
+	if constexpr (std::endian::native == std::endian::little || sizeof(T) == 1)
+		return v;
+	else
+		return std::byteswap(v);
+}
+
+template<typename T>
+constexpr T from_little_endian(T v) noexcept {
+	return to_little_endian(v);
+}
+
+}
+
+template<io::ByteWriter W>
+class binary_encoder {
+public:
+	explicit binary_encoder(W& writer) noexcept : writer_(writer) {}
+
+	template<typename... Args>
+	[[nodiscard]] status operator () (const Args&... args) {
+		status res;
+		((res = serialize(*this, args), res.has_value()) && ...);
+		return res;
+	}
+
+	[[nodiscard]] status write_raw(std::span<const std::byte> bytes) {
+		if (bytes.empty()) return {};
+		if constexpr (io::BufferedByteWriter<W>) {
+			if (bytes.size() <= 64) {
+				auto dst = writer_.reserve(bytes.size());
+				if (!dst) return fail(detail::from_io_errc(dst.error()), "reserve failed");
+				std::memcpy(*dst, bytes.data(), bytes.size());
+				writer_.advance(bytes.size());
+				written_ += bytes.size();
+				return {};
+			}
+		}
+		if (auto r = writer_.write(bytes); !r)
+			return fail(detail::from_io_errc(r.error()), "write failed");
+		written_ += bytes.size();
+		return {};
+	}
+
+	template<typename T>
+	[[nodiscard]] status write_trivial(const T& v) {
+		if constexpr (io::BufferedByteWriter<W>) {
+			auto dst = writer_.reserve(sizeof(T));
+			if (!dst) return fail(detail::from_io_errc(dst.error()), "reserve failed");
+			std::memcpy(*dst, &v, sizeof(T));
+			writer_.advance(sizeof(T));
+			written_ += sizeof(T);
+			return {};
+		}
+		else
+			return write_raw({ reinterpret_cast<const std::byte*>(&v), sizeof(T) });
+	}
+
+	[[nodiscard]] status write_varint(uint64_t v) {
+		std::byte buf[10];
+		size_t n = 0;
+		while (v >= 0x80) {
+			buf[n++] = static_cast<std::byte>((v & 0x7F) | 0x80);
+			v >>= 7;
+		}
+		buf[n++] = static_cast<std::byte>(v);
+		return write_raw({ buf, n });
+	}
+
+	[[nodiscard]] status write_bool(bool v) {
+		uint8_t b = v ? 1 : 0;
+		return write_trivial(b);
+	}
+
+	template<std::integral T>
+	[[nodiscard]] status write_int(T v) {
+		using U = std::make_unsigned_t<T>;
+		U le = detail::to_little_endian(static_cast<U>(v));
+		return write_trivial(le);
+	}
+
+	template<std::floating_point T>
+	[[nodiscard]] status write_float(T v) {
+		if constexpr (sizeof(T) == 4)
+			return write_int(std::bit_cast<uint32_t>(v));
+		else
+			return write_int(std::bit_cast<uint64_t>(v));
+	}
+
+	template<Enum E>
+	[[nodiscard]] status write_enum(E v) {
+		return write_int(std::to_underlying(v));
+	}
+
+	[[nodiscard]] status write_string(std::string_view sv) {
+		if (auto r = write_varint(sv.size()); !r) return r;
+		return write_raw(io::as_bytes(sv));
+	}
+
+	[[nodiscard]] status write_bytes(const std::vector<std::byte>& v) {
+		if (auto r = write_varint(v.size()); !r) return r;
+		return write_raw(v);
+	}
+
+	template<typename T>
+	[[nodiscard]] status write_optional(const std::optional<T>& opt) {
+		if (!opt) return write_bool(false);
+		if (auto r = write_bool(true); !r) return r;
+		return serialize(*this, *opt);
+	}
+
+	template<typename... Ts>
+	[[nodiscard]] status write_variant(const std::variant<Ts...>& var) {
+		if (var.valueless_by_exception())
+			return fail(errc::invalid_format, "valueless variant");
+		if (auto r = write_varint(var.index()); !r) return r;
+		return std::visit([&](const auto& alt) { return serialize(*this, alt); }, var);
+	}
+
+	template<typename T, size_t N>
+	[[nodiscard]] status write_fixed_array(const std::array<T, N>& arr) {
+		if constexpr (is_bitwise_serializable<T>())
+			return write_raw({ reinterpret_cast<const std::byte*>(arr.data()), sizeof(arr) });
+		else {
+			for (const auto& elem : arr)
+				if (auto r = serialize(*this, elem); !r) return r;
+			return {};
+		}
+	}
+
+	template<typename Tuple>
+	[[nodiscard]] status write_tuple(const Tuple& t) {
+		status res;
+		std::apply([&](const auto&... elems) {
+			((res = serialize(*this, elems), res.has_value()) && ...);
+		}, t);
+		return res;
+	}
+
+	template<typename Map>
+	[[nodiscard]] status write_map(const Map& m) {
+		if (auto r = write_varint(std::ranges::size(m)); !r) return r;
+		for (const auto& [k, v] : m) {
+			if (auto r = serialize(*this, k); !r) return r;
+			if (auto r = serialize(*this, v); !r) return r;
+		}
+		return {};
+	}
+
+	template<typename Seq>
+	[[nodiscard]] status write_sequence(const Seq& seq) {
+		using E = std::ranges::range_value_t<Seq>;
+		if (auto r = write_varint(std::ranges::size(seq)); !r) return r;
+		if constexpr (std::ranges::contiguous_range<Seq> && is_bitwise_serializable<E>()) {
+			auto sp = std::span(seq);
+			return write_raw({ reinterpret_cast<const std::byte*>(sp.data()), sp.size_bytes() });
+		}
+		else {
+			for (const auto& elem : seq)
+				if (auto r = serialize(*this, elem); !r) return r;
+			return {};
+		}
+	}
+
+	template<typename T>
+	[[nodiscard]] status write_struct(const T& obj) {
+		if constexpr (is_bitwise_serializable<T>())
+			return write_trivial(obj);
+		else {
+			status res;
+			for_each_field(obj, [&](auto, const auto& field) {
+				if (res) res = serialize(*this, field);
+			});
+			return res;
+		}
+	}
+
+	[[nodiscard]] uint64_t bytes_written() const noexcept { return written_; }
+	[[nodiscard]] error last_error(errc code) const {
+		return { code, static_cast<size_t>(written_), error_msg_ };
+	}
+
+private:
+	status fail(errc code, std::string msg) {
+		error_msg_ = std::move(msg);
+		return std::unexpected(code);
+	}
+
+	W& writer_;
+	uint64_t written_ = 0;
+	std::string error_msg_;
+};
+
+template<io::ByteReader R>
+class binary_decoder {
+public:
+	explicit binary_decoder(R& reader, size_t max_alloc = 256ull << 20) noexcept
+		: reader_(reader), max_alloc_(max_alloc) {}
+
+	template<typename... Args>
+	[[nodiscard]] status operator () (Args&... args) {
+		status res;
+		((res = deserialize(*this, args), res.has_value()) && ...);
+		return res;
+	}
+
+	[[nodiscard]] status read_raw(std::span<std::byte> buf) {
+		if (buf.empty()) return {};
+		if constexpr (io::ContiguousByteReader<R>) {
+			if (buf.size() <= 64) {
+				auto src = reader_.peek(buf.size());
+				if (!src) return fail(detail::from_io_errc(src.error()), "unexpected eof");
+				std::memcpy(buf.data(), *src, buf.size());
+				reader_.consume(buf.size());
+				read_ += buf.size();
+				return {};
+			}
+		}
+		if (auto r = reader_.read_exact(buf); !r)
+			return fail(detail::from_io_errc(r.error()), "read failed");
+		read_ += buf.size();
+		return {};
+	}
+
+	template<typename T>
+	[[nodiscard]] status read_trivial(T& v) {
+		if constexpr (io::ContiguousByteReader<R>) {
+			auto src = reader_.peek(sizeof(T));
+			if (!src) return fail(detail::from_io_errc(src.error()), "unexpected eof");
+			std::memcpy(&v, *src, sizeof(T));
+			reader_.consume(sizeof(T));
+			read_ += sizeof(T);
+			return {};
+		}
+		else
+			return read_raw({ reinterpret_cast<std::byte*>(&v), sizeof(T) });
+	}
+
+	[[nodiscard]] status read_varint(uint64_t& out) {
+		out = 0;
+		for (int shift = 0; shift < 64; shift += 7) {
+			uint8_t b = 0;
+			if (auto r = read_trivial(b); !r) return r;
+			if (shift == 63 && b > 1)
+				return fail(errc::invalid_format, "varint overflow");
+			out |= static_cast<uint64_t>(b & 0x7F) << shift;
+			if ((b & 0x80) == 0) return {};
+		}
+		return fail(errc::invalid_format, "varint too long");
+	}
+
+	[[nodiscard]] status read_bool(bool& v) {
+		uint8_t b = 0;
+		if (auto r = read_trivial(b); !r) return r;
+		if (b > 1) return fail(errc::invalid_format, "invalid bool byte");
+		v = b != 0;
+		return {};
+	}
+
+	template<std::integral T>
+	[[nodiscard]] status read_int(T& v) {
+		using U = std::make_unsigned_t<T>;
+		U le = 0;
+		if (auto r = read_trivial(le); !r) return r;
+		v = static_cast<T>(detail::from_little_endian(le));
+		return {};
+	}
+
+	template<std::floating_point T>
+	[[nodiscard]] status read_float(T& v) {
+		if constexpr (sizeof(T) == 4) {
+			uint32_t bits = 0;
+			if (auto r = read_int(bits); !r) return r;
+			v = std::bit_cast<T>(bits);
+			return {};
+		}
+		else {
+			uint64_t bits = 0;
+			if (auto r = read_int(bits); !r) return r;
+			v = std::bit_cast<T>(bits);
+			return {};
+		}
+	}
+
+	template<Enum E>
+	[[nodiscard]] status read_enum(E& v) {
+		std::underlying_type_t<E> raw{};
+		if (auto r = read_int(raw); !r) return r;
+		v = static_cast<E>(raw);
+		return {};
+	}
+
+	[[nodiscard]] status read_string(std::string& s) {
+		uint64_t len = 0;
+		if (auto r = read_varint(len); !r) return r;
+		if (len > max_alloc_)
+			return fail(errc::limit_exceeded, "string length exceeds limit");
+		s.resize(static_cast<size_t>(len));
+		return read_raw({ reinterpret_cast<std::byte*>(s.data()), s.size() });
+	}
+
+	[[nodiscard]] status read_bytes(std::vector<std::byte>& v) {
+		uint64_t len = 0;
+		if (auto r = read_varint(len); !r) return r;
+		if (len > max_alloc_)
+			return fail(errc::limit_exceeded, "bytes length exceeds limit");
+		v.resize(static_cast<size_t>(len));
+		return read_raw(v);
+	}
+
+	template<typename T>
+	[[nodiscard]] status read_optional(std::optional<T>& opt) {
+		bool has = false;
+		if (auto r = read_bool(has); !r) return r;
+		if (!has) {
+			opt.reset();
+			return {};
+		}
+		T val{};
+		if (auto r = deserialize(*this, val); !r) return r;
+		opt.emplace(std::move(val));
+		return {};
+	}
+
+	template<typename... Ts>
+	[[nodiscard]] status read_variant(std::variant<Ts...>& var) {
+		uint64_t idx = 0;
+		if (auto r = read_varint(idx); !r) return r;
+		if (idx >= sizeof...(Ts))
+			return fail(errc::invalid_format, "variant index out of range");
+		status res;
+		[&]<size_t... Is>(std::index_sequence<Is...>) {
+			((Is == idx ? (res = read_variant_alt<Is>(var), true) : false) || ...);
+		}(std::make_index_sequence<sizeof...(Ts)>{});
+		return res;
+	}
+
+	template<typename T, size_t N>
+	[[nodiscard]] status read_fixed_array(std::array<T, N>& arr) {
+		if constexpr (is_bitwise_serializable<T>())
+			return read_raw({ reinterpret_cast<std::byte*>(arr.data()), sizeof(arr) });
+		else {
+			for (auto& elem : arr)
+				if (auto r = deserialize(*this, elem); !r) return r;
+			return {};
+		}
+	}
+
+	template<typename Tuple>
+	[[nodiscard]] status read_tuple(Tuple& t) {
+		status res;
+		std::apply([&](auto&... elems) {
+			((res = deserialize(*this, elems), res.has_value()) && ...);
+		}, t);
+		return res;
+	}
+
+	template<typename Map>
+	[[nodiscard]] status read_map(Map& m) {
+		uint64_t len = 0;
+		if (auto r = read_varint(len); !r) return r;
+		using K = typename Map::key_type;
+		using V = typename Map::mapped_type;
+		if (len > max_alloc_ / (sizeof(K) + sizeof(V) + 1))
+			return fail(errc::limit_exceeded, "map length exceeds limit");
+		m.clear();
+		for (uint64_t i = 0; i < len; ++i) {
+			K k{};
+			V v{};
+			if (auto r = deserialize(*this, k); !r) return r;
+			if (auto r = deserialize(*this, v); !r) return r;
+			m.emplace(std::move(k), std::move(v));
+		}
+		return {};
+	}
+
+	template<typename Set>
+	[[nodiscard]] status read_set(Set& s) {
+		uint64_t len = 0;
+		if (auto r = read_varint(len); !r) return r;
+		using K = typename Set::key_type;
+		if (len > max_alloc_ / (sizeof(K) + 1))
+			return fail(errc::limit_exceeded, "set length exceeds limit");
+		s.clear();
+		for (uint64_t i = 0; i < len; ++i) {
+			K k{};
+			if (auto r = deserialize(*this, k); !r) return r;
+			s.emplace(std::move(k));
+		}
+		return {};
+	}
+
+	template<typename Seq>
+	[[nodiscard]] status read_sequence(Seq& seq) {
+		uint64_t len = 0;
+		if (auto r = read_varint(len); !r) return r;
+		using E = std::ranges::range_value_t<Seq>;
+		if (len > max_alloc_ / (sizeof(E) > 0 ? sizeof(E) : 1))
+			return fail(errc::limit_exceeded, "sequence length exceeds limit");
+		if constexpr (std::ranges::contiguous_range<Seq> && is_bitwise_serializable<E>() && requires(Seq& s, size_t n) { s.resize(n); }) {
+			seq.resize(static_cast<size_t>(len));
+			return read_raw({ reinterpret_cast<std::byte*>(seq.data()), seq.size() * sizeof(E) });
+		}
+		else {
+			seq.clear();
+			if constexpr (requires(Seq& s, size_t n) { s.reserve(n); })
+				seq.reserve(static_cast<size_t>(len));
+			for (uint64_t i = 0; i < len; ++i) {
+				E elem{};
+				if (auto r = deserialize(*this, elem); !r) return r;
+				seq.push_back(std::move(elem));
+			}
+			return {};
+		}
+	}
+
+	template<typename T>
+	[[nodiscard]] status read_struct(T& obj) {
+		if constexpr (is_bitwise_serializable<T>())
+			return read_trivial(obj);
+		else {
+			status res;
+			for_each_field(obj, [&](auto, auto& field) {
+				if (res) res = deserialize(*this, field);
+			});
+			return res;
+		}
+	}
+
+	[[nodiscard]] uint64_t bytes_read() const noexcept { return read_; }
+	[[nodiscard]] error last_error(errc code) const {
+		return { code, static_cast<size_t>(read_), error_msg_ };
+	}
+
+private:
+	template<size_t I, typename... Ts>
+	status read_variant_alt(std::variant<Ts...>& var) {
+		using Alt = std::variant_alternative_t<I, std::variant<Ts...>>;
+		Alt val{};
+		if (auto r = deserialize(*this, val); !r) return r;
+		var.template emplace<I>(std::move(val));
+		return {};
+	}
+
+	status fail(errc code, std::string msg) {
+		error_msg_ = std::move(msg);
+		return std::unexpected(code);
+	}
+
+	R& reader_;
+	size_t max_alloc_;
+	uint64_t read_ = 0;
+	std::string error_msg_;
+};
+
+template<typename T>
+[[nodiscard]] result<> write_binary(io::ByteWriter auto& writer, const T& value, binary_options opt = {}) {
+	binary_encoder enc(writer);
+	uint8_t flags = opt.embed_schema ? detail::kBinaryFlagSchema : 0;
+	if (auto r = enc.write_raw(detail::kBinaryMagic); !r) return std::unexpected(enc.last_error(r.error()));
+	if (auto r = enc.write_int(detail::kBinaryVersion); !r) return std::unexpected(enc.last_error(r.error()));
+	if (auto r = enc.write_int(flags); !r) return std::unexpected(enc.last_error(r.error()));
+
+	if (auto r = serialize(enc, value); !r)
+		return std::unexpected(enc.last_error(r.error()));
+
+	if (opt.embed_schema) {
+		uint64_t schema_offset = enc.bytes_written();
+		auto sc = schema_of<T>();
+		if (auto r = serialize(enc, sc); !r)
+			return std::unexpected(enc.last_error(r.error()));
+		if (auto r = enc.write_int(schema_offset); !r)
+			return std::unexpected(enc.last_error(r.error()));
+		if (auto r = enc.write_int(schema_hash_of<T>()); !r)
+			return std::unexpected(enc.last_error(r.error()));
+		if (auto r = enc.write_raw(detail::kBinaryMagic); !r)
+			return std::unexpected(enc.last_error(r.error()));
+	}
+	return {};
+}
+
+template<typename T>
+[[nodiscard]] result<T> read_binary(io::ByteReader auto& reader, binary_options opt = {}) {
+	binary_decoder dec(reader, opt.max_allocation_bytes);
+	std::array<std::byte, 4> magic{};
+	uint8_t version = 0;
+	uint8_t flags = 0;
+	if (auto r = dec.read_raw(magic); !r) return std::unexpected(dec.last_error(r.error()));
+	if (magic != detail::kBinaryMagic)
+		return std::unexpected(error{ errc::invalid_format, 0, "invalid binary magic" });
+	if (auto r = dec.read_int(version); !r) return std::unexpected(dec.last_error(r.error()));
+	if (version != detail::kBinaryVersion)
+		return std::unexpected(error{ errc::invalid_format, 4, "unsupported binary version" });
+	if (auto r = dec.read_int(flags); !r) return std::unexpected(dec.last_error(r.error()));
+
+	T value{};
+	if (auto r = deserialize(dec, value); !r)
+		return std::unexpected(dec.last_error(r.error()));
+
+	if ((flags & detail::kBinaryFlagSchema) != 0) {
+		schema sc{};
+		if (auto r = deserialize(dec, sc); !r)
+			return std::unexpected(dec.last_error(r.error()));
+		uint64_t schema_offset = 0;
+		uint64_t schema_hash = 0;
+		std::array<std::byte, 4> tail_magic{};
+		if (auto r = dec.read_int(schema_offset); !r) return std::unexpected(dec.last_error(r.error()));
+		if (auto r = dec.read_int(schema_hash); !r) return std::unexpected(dec.last_error(r.error()));
+		if (auto r = dec.read_raw(tail_magic); !r) return std::unexpected(dec.last_error(r.error()));
+		if (tail_magic != detail::kBinaryMagic)
+			return std::unexpected(error{ errc::invalid_format, static_cast<size_t>(dec.bytes_read()), "invalid trailer magic" });
+		if (schema_hash != schema_hash_of<T>())
+			return std::unexpected(error{ errc::schema_mismatch, static_cast<size_t>(dec.bytes_read()), "schema hash mismatch" });
+	}
+	return value;
+}
+
+template<typename T>
+[[nodiscard]] result<std::vector<std::byte>> to_binary(const T& value, binary_options opt = {}) {
+	io::buffer_writer bw(256);
+	if (auto r = write_binary(bw, value, opt); !r)
+		return std::unexpected(std::move(r.error()));
+	return bw.take();
+}
+
+template<typename T>
+[[nodiscard]] result<T> from_binary(std::span<const std::byte> data, binary_options opt = {}) {
+	io::span_reader sr(data);
+	return read_binary<T>(sr, opt);
+}
+
+[[nodiscard]] inline result<schema> read_binary_schema(std::span<const std::byte> data, binary_options opt = {}) {
+	if (data.size() < 26)
+		return std::unexpected(error{ errc::eof, 0, "binary document too small" });
+	if (std::memcmp(data.data(), detail::kBinaryMagic.data(), 4) != 0)
+		return std::unexpected(error{ errc::invalid_format, 0, "invalid binary magic" });
+	if ((static_cast<uint8_t>(data[5]) & detail::kBinaryFlagSchema) == 0)
+		return std::unexpected(error{ errc::schema_mismatch, 5, "binary document has no embedded schema" });
+	if (std::memcmp(data.data() + data.size() - 4, detail::kBinaryMagic.data(), 4) != 0)
+		return std::unexpected(error{ errc::invalid_format, data.size() - 4, "invalid trailer magic" });
+
+	uint64_t schema_offset = 0;
+	std::memcpy(&schema_offset, data.data() + data.size() - 20, sizeof(uint64_t));
+	schema_offset = detail::from_little_endian(schema_offset);
+	if (schema_offset >= data.size() - 20)
+		return std::unexpected(error{ errc::invalid_format, data.size() - 20, "invalid schema offset" });
+
+	io::span_reader sr(data.subspan(static_cast<size_t>(schema_offset), data.size() - 20 - static_cast<size_t>(schema_offset)));
+	binary_decoder dec(sr, opt.max_allocation_bytes);
+	schema sc{};
+	if (auto r = deserialize(dec, sc); !r)
+		return std::unexpected(dec.last_error(r.error()));
+	return sc;
+}
+
+}

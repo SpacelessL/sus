@@ -661,6 +661,52 @@ public:
 		return {};
 	}
 
+	[[nodiscard]] status read_any_envelope(std::optional<std::pair<std::string, std::string>>& out) {
+		skip_ws();
+		auto c = peek_char();
+		if (!c) return std::unexpected(c.error());
+		if (*c == 'n') {
+			if (auto r = expect_literal("null"); !r) return r;
+			out.reset();
+			return {};
+		}
+		if (auto r = expect_char('{'); !r) return r;
+		std::string type_name;
+		std::string raw_value;
+		bool got_type = false, got_value = false;
+		skip_ws();
+		if (auto p = peek_char(); p && *p == '}') {
+			(void)next_char();
+			return fail(errc::missing_field, "empty any object");
+		}
+		while (true) {
+			std::string key;
+			if (auto r = read_string(key); !r) return r;
+			skip_ws();
+			if (auto r = expect_char(':'); !r) return r;
+			if (key == "$type") {
+				if (auto r = read_string(type_name); !r) return r;
+				got_type = true;
+			}
+			else if (key == "$value") {
+				if (auto r = capture_value(raw_value); !r) return r;
+				got_value = true;
+			}
+			else {
+				if (auto r = skip_value(); !r) return r;
+			}
+			skip_ws();
+			auto sep = next_char();
+			if (!sep) return std::unexpected(sep.error());
+			if (*sep == '}') break;
+			if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
+		}
+		if (!got_type || !got_value)
+			return fail(errc::missing_field, "incomplete any object");
+		out.emplace(std::move(type_name), std::move(raw_value));
+		return {};
+	}
+
 	[[nodiscard]] status ensure_eof() {
 		skip_ws();
 		auto c = peek_char();
@@ -778,6 +824,65 @@ private:
 			out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
 			out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
 		}
+	}
+
+	status capture_value(std::string& out) {
+		skip_ws();
+		auto c = peek_char();
+		if (!c) return std::unexpected(c.error());
+		out.clear();
+		if (*c == '"') {
+			auto ch = next_char();
+			if (!ch) return std::unexpected(ch.error());
+			out.push_back(*ch);
+			while (true) {
+				auto nc = next_char();
+				if (!nc) return std::unexpected(nc.error());
+				out.push_back(*nc);
+				if (*nc == '\\') {
+					auto esc = next_char();
+					if (!esc) return std::unexpected(esc.error());
+					out.push_back(*esc);
+				}
+				else if (*nc == '"')
+					return {};
+			}
+		}
+		if (*c == '{' || *c == '[') {
+			int depth = 0;
+			bool in_str = false;
+			while (true) {
+				auto nc = next_char();
+				if (!nc) return std::unexpected(nc.error());
+				out.push_back(*nc);
+				if (in_str) {
+					if (*nc == '\\') {
+						auto esc = next_char();
+						if (!esc) return std::unexpected(esc.error());
+						out.push_back(*esc);
+					}
+					else if (*nc == '"')
+						in_str = false;
+				}
+				else {
+					if (*nc == '"') in_str = true;
+					else if (*nc == '{' || *nc == '[') ++depth;
+					else if (*nc == '}' || *nc == ']') {
+						if (--depth == 0) return {};
+					}
+				}
+			}
+		}
+		while (true) {
+			auto p = peek_char();
+			if (!p) break;
+			if (*p == ',' || *p == '}' || *p == ']' || *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+				break;
+			out.push_back(*p);
+			(void)next_char();
+		}
+		if (out.empty()) return fail(errc::invalid_format, "expected JSON value");
+		return {};
 	}
 
 	status skip_value() {

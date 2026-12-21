@@ -36,6 +36,7 @@ enum class type_kind : uint8_t {
 	variant,
 	enum_,
 	struct_,
+	any_,
 };
 
 struct field_schema {
@@ -124,6 +125,8 @@ consteval uint64_t hash_type(uint64_t h) {
 		else
 			return hash_type<W>(h);
 	}
+	else if constexpr (requires { { codec<U>::schema_kind } -> std::convertible_to<type_kind>; })
+		return fnv1a_step(h, static_cast<uint8_t>(codec<U>::schema_kind));
 	else if constexpr (has_custom_codec<U>())
 		static_assert(false, "Custom codec<T> must define to_wire/from_wire to generate a schema");
 	else if constexpr (std::is_same_v<U, bool> || std::is_arithmetic_v<U>)
@@ -197,6 +200,16 @@ struct schema_builder {
 				return add<typename W::value_type>();
 			else
 				return add<W>();
+		}
+		else if constexpr (requires { { codec<U>::schema_kind } -> std::convertible_to<type_kind>; }) {
+			auto key = std::type_index(typeid(U));
+			if (auto it = cache.find(key); it != cache.end())
+				return it->second;
+			uint32_t id = static_cast<uint32_t>(out.types.size());
+			cache.emplace(key, id);
+			out.types.emplace_back();
+			out.types[id].kind = codec<U>::schema_kind;
+			return id;
 		}
 		else if constexpr (has_custom_codec<U>())
 			static_assert(false, "Custom codec<T> must define to_wire/from_wire to generate a schema");

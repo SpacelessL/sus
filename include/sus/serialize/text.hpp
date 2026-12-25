@@ -39,8 +39,9 @@ namespace detail {
 
 template<typename T>
 consteval bool has_formattable_annotation() {
-	if constexpr (std::is_class_v<T>)
-		return !std::meta::annotations_of_with_type(^^T, ^^formattable_t).empty();
+	using U = std::remove_cvref_t<T>;
+	if constexpr (std::is_class_v<U>)
+		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^formattable_t).empty();
 	else
 		return false;
 }
@@ -61,6 +62,19 @@ consteval bool is_in_std_namespace() {
 }
 
 template<typename T>
+consteval bool is_text_serializable();
+
+template<typename Tuple, size_t... Is>
+consteval bool is_tuple_text_serializable(std::index_sequence<Is...>) {
+	return (is_text_serializable<std::tuple_element_t<Is, Tuple>>() && ...);
+}
+
+template<typename... Ts>
+consteval bool is_variant_text_serializable(std::variant<Ts...>*) {
+	return (is_text_serializable<Ts>() && ...);
+}
+
+template<typename T>
 consteval bool is_text_serializable() {
 	using U = std::remove_cvref_t<T>;
 	if constexpr (std::is_pointer_v<U>)
@@ -71,8 +85,12 @@ consteval bool is_text_serializable() {
 		return true;
 	else if constexpr (is_optional<U>::value)
 		return is_text_serializable<typename U::value_type>();
+	else if constexpr (is_variant<U>::value)
+		return is_variant_text_serializable(static_cast<U*>(nullptr));
 	else if constexpr (is_std_array<U>::value)
 		return is_text_serializable<typename U::value_type>();
+	else if constexpr (is_pair<U>::value || is_tuple<U>::value)
+		return is_tuple_text_serializable<U>(std::make_index_sequence<std::tuple_size_v<U>>{});
 	else if constexpr (MapLike<U>)
 		return is_text_serializable<typename U::key_type>() && is_text_serializable<typename U::mapped_type>();
 	else if constexpr (SetLike<U> || SequenceContainer<U>)
@@ -367,8 +385,9 @@ template<typename T>
 namespace detail {
 
 template<typename T>
-	requires (ser::detail::is_text_serializable<T>())
+requires (ser::detail::is_text_serializable<T>())
 struct format_arg_hook<T> {
+	static constexpr bool specialized = true;
 	static auto wrap(const T& x) noexcept { return ser::as_text(x); }
 };
 
@@ -430,7 +449,7 @@ struct std::formatter<spaceless::ser::json_wrapper<T>> {
 };
 
 template<spaceless::ser::TextFormattable T, typename CharT>
-	requires std::same_as<CharT, char>
+requires std::same_as<CharT, char>
 struct std::formatter<T, CharT> {
 	bool pretty = false;
 

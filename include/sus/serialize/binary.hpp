@@ -120,8 +120,10 @@ public:
 	[[nodiscard]] status write_float(T v) {
 		if constexpr (sizeof(T) == 4)
 			return write_int(std::bit_cast<uint32_t>(v));
-		else
+		else if constexpr (sizeof(T) == 8)
 			return write_int(std::bit_cast<uint64_t>(v));
+		else
+			return write_int(std::bit_cast<uint64_t>(static_cast<double>(v)));
 	}
 
 	template<Enum E>
@@ -311,10 +313,16 @@ public:
 			v = std::bit_cast<T>(bits);
 			return {};
 		}
-		else {
+		else if constexpr (sizeof(T) == 8) {
 			uint64_t bits = 0;
 			if (auto r = read_int(bits); !r) return r;
 			v = std::bit_cast<T>(bits);
+			return {};
+		}
+		else {
+			uint64_t bits = 0;
+			if (auto r = read_int(bits); !r) return r;
+			v = static_cast<T>(std::bit_cast<double>(bits));
 			return {};
 		}
 	}
@@ -441,7 +449,7 @@ public:
 		else {
 			seq.clear();
 			if constexpr (requires(Seq& s, size_t n) { s.reserve(n); })
-				seq.reserve(static_cast<size_t>(len));
+				seq.reserve(len < 1024 ? static_cast<size_t>(len) : size_t(1024));
 			for (uint64_t i = 0; i < len; ++i) {
 				E elem{};
 				if (auto r = deserialize(*this, elem); !r) return r;

@@ -17,8 +17,8 @@ public:
 
 	pause_guard(const pause_guard&) = delete;
 	pause_guard(pause_guard&&) = delete;
-	pause_guard& operator=(const pause_guard&) = delete;
-	pause_guard& operator=(pause_guard&&) = delete;
+	pause_guard& operator = (const pause_guard&) = delete;
+	pause_guard& operator = (pause_guard&&) = delete;
 private:
 	StopWatch* p_;
 	bool was_running_;
@@ -34,8 +34,8 @@ public:
 
 	run_guard(const run_guard&) = delete;
 	run_guard(run_guard&&) = delete;
-	run_guard& operator=(const run_guard&) = delete;
-	run_guard& operator=(run_guard&&) = delete;
+	run_guard& operator = (const run_guard&) = delete;
+	run_guard& operator = (run_guard&&) = delete;
 private:
 	StopWatch* p_;
 	bool was_paused_;

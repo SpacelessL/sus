@@ -32,6 +32,7 @@ class logger_manager;
 namespace {
 static thread_local bool t_is_logger_thread = false;
 static std::atomic_bool g_crashing = false;
+static std::atomic_bool g_shutdown = false;
 static std::atomic<logger_manager*> g_manager_ptr = nullptr;
 static std::atomic<io::native_handle_t> g_emergency_file = io::invalid_handle;
 
@@ -144,6 +145,7 @@ public:
 	}
 
 	~logger_manager() {
+		g_shutdown.store(true, std::memory_order_release);
 		g_manager_ptr.store(nullptr, std::memory_order_release);
 		thread_.request_stop();
 		flush_cv_.notify_all();
@@ -229,7 +231,8 @@ public:
 	void log(const log_record& record) noexcept override {
 		try {
 			auto x = use_color_ ? std::format("{:c}", record) : std::format("{}", record);
-			std::printf("%s\n", x.c_str());
+			(void)std::fwrite(x.data(), 1, x.size(), stdout);
+			(void)std::fputc('\n', stdout);
 		}
 		SUS_LOGGER_CATCH_EXCEPTIONS("terminal_logger")
 	}
@@ -308,14 +311,17 @@ log_level logging::level() noexcept {
 }
 
 void logging::register_logger(std::unique_ptr<logger> lg) {
+	if (g_shutdown.load(std::memory_order_acquire)) return;
 	get_logger_manager().register_logger(std::move(lg));
 }
 
 void logging::register_sync_logger(std::unique_ptr<logger> lg) {
+	if (g_shutdown.load(std::memory_order_acquire)) return;
 	get_logger_manager().register_sync_logger(std::move(lg));
 }
 
 void logging::log(log_record record) noexcept {
+	if (g_shutdown.load(std::memory_order_acquire)) return;
 	get_logger_manager().append(std::move(record));
 }
 

@@ -1,7 +1,6 @@
 add_library(sus
 	sus/internal/mpsc_queue.hpp
 	sus/arguments.hpp
-	sus/arguments.cpp
 	sus/misc.hpp
 	sus/benchmark.hpp
 	sus/io.hpp
@@ -25,6 +24,9 @@ add_library(sus
 	sus/any.cpp
 	sus/macro.hpp
 	sus/math.hpp
+	sus/random.hpp
+	sus/rate_limit.hpp
+	sus/scope_guard.hpp
 	sus/stop_watch.hpp
 	sus/time.hpp
 	sus/time.cpp

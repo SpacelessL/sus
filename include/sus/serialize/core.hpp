@@ -146,8 +146,9 @@ concept BuiltinType = std::is_same_v<std::remove_cvref_t<T>, bool>
 
 template<typename T>
 consteval bool has_serializable_annotation() {
-	if constexpr (std::is_class_v<T>)
-		return !std::meta::annotations_of_with_type(^^T, ^^serializable_t).empty();
+	using U = std::remove_cvref_t<T>;
+	if constexpr (std::is_class_v<U>)
+		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^serializable_t).empty();
 	else
 		return false;
 }
@@ -389,7 +390,7 @@ template<typename Enc, typename T>
 	else if constexpr (detail::ReflectedStruct<U>)
 		return enc.write_struct(value);
 	else
-		static_assert(false, "Type is not serializable");
+		static_assert(false, std::meta::display_string_of(std::meta::dealias(^^U)));
 }
 
 template<typename Dec, typename T>
@@ -426,7 +427,7 @@ template<typename Dec, typename T>
 	else if constexpr (detail::ReflectedStruct<U>)
 		return dec.read_struct(value);
 	else
-		static_assert(false, "Type is not deserializable");
+		static_assert(false, std::meta::display_string_of(std::meta::dealias(^^U)));
 }
 
 template<typename Enc, typename T>

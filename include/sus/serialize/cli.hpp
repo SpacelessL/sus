@@ -135,6 +135,17 @@ consteval std::string_view type_version() {
 	return {};
 }
 
+template<typename T>
+consteval std::string_view subcommand_name() {
+	using U = std::remove_cvref_t<T>;
+	if constexpr (std::is_class_v<U>) {
+		constexpr auto r = std::meta::dealias(^^U);
+		if (auto a = std::meta::annotations_of_with_type(r, ^^ser::rename); !a.empty())
+			return std::meta::extract<ser::rename>(a[0]).name;
+	}
+	return ser::type_name_of<U>();
+}
+
 inline std::string to_kebab(std::string_view sv) {
 	std::string out(sv);
 	for (char& c : out)
@@ -419,7 +430,7 @@ template<typename... Ts>
 void format_subcommands(std::variant<Ts...>*, std::string& out) {
 	out += "\nCommands:\n";
 	([&] {
-		auto name = to_kebab(ser::type_name_of<Ts>());
+		auto name = to_kebab(subcommand_name<Ts>());
 		auto d = type_about<Ts>();
 		std::string left = "  " + name;
 		if (left.size() < 30) left.append(30 - left.size(), ' ');
@@ -516,23 +527,6 @@ result<> assign_field_value(T& field, std::string_view raw, std::string_view dis
 	}
 }
 
-template<typename T>
-struct parse_state {
-	T& target;
-	std::string_view program;
-	std::vector<std::string> seen_flags;
-	size_t pos_cursor = 0;
-
-	bool is_seen(std::string_view name) const {
-		for (const auto& s : seen_flags)
-			if (s == name) return true;
-		return false;
-	}
-	void mark_seen(std::string name) {
-		if (!is_seen(name)) seen_flags.push_back(std::move(name));
-	}
-};
-
 template<typename Obj>
 bool try_apply_long(Obj& obj, std::string_view prefix, std::string_view key, std::optional<std::string_view> eq_val,
 	std::span<const std::string_view> args, size_t& i, bool negated,
@@ -609,8 +603,11 @@ bool try_apply_short(Obj& obj, char ch, std::optional<std::string_view> attached
 					}
 					else {
 						was_bool = false;
-						if (attached && !attached->empty())
-							out_res = assign_field_value(obj.[:m:], *attached, std::string("-") + ch);
+						if (attached && !attached->empty()) {
+							std::string_view val = *attached;
+							if (val.starts_with('=')) val.remove_prefix(1);
+							out_res = assign_field_value(obj.[:m:], val, std::string("-") + ch);
+						}
 						else if (i + 1 < args.size())
 							out_res = assign_field_value(obj.[:m:], args[++i], std::string("-") + ch);
 						else
@@ -625,21 +622,21 @@ bool try_apply_short(Obj& obj, char ch, std::optional<std::string_view> attached
 }
 
 template<typename T>
-result<> parse_into(T& target, std::span<const std::string_view> args, std::string_view program);
+result<> parse_into(T& target, std::span<const std::string_view> args, std::string_view program, bool overlay = false);
 
 template<typename... Ts>
 result<> parse_subcommand_variant(std::variant<Ts...>& var, std::string_view cmd_name,
-	std::span<const std::string_view> rest, std::string_view program) {
+	std::span<const std::string_view> rest, std::string_view program, bool overlay) {
 	bool matched = false;
 	result<> res;
 	([&] {
 		if (matched) return;
-		auto name = to_kebab(ser::type_name_of<Ts>());
+		auto name = to_kebab(subcommand_name<Ts>());
 		if (flag_name_eq(name, cmd_name)) {
 			matched = true;
 			Ts sub{};
 			std::string sub_prog = std::string(program) + " " + name;
-			res = parse_into(sub, rest, sub_prog);
+			res = parse_into(sub, rest, sub_prog, overlay);
 			if (res) var.template emplace<Ts>(std::move(sub));
 		}
 	}(), ...);
@@ -649,7 +646,8 @@ result<> parse_subcommand_variant(std::variant<Ts...>& var, std::string_view cmd
 }
 
 template<typename Obj>
-result<> apply_env_and_required(Obj& obj, std::string_view prefix, const std::vector<std::string>& seen_flags) {
+result<> apply_env_and_required(Obj& obj, std::string_view prefix, const std::vector<std::string>& seen_flags, bool overlay) {
+	if (overlay) return {};
 	constexpr auto ctx = std::meta::access_context::unchecked();
 	result<> res;
 	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^Obj, ctx))) {
@@ -662,7 +660,7 @@ result<> apply_env_and_required(Obj& obj, std::string_view prefix, const std::ve
 					std::string sub = prefix.empty()
 						? to_kebab(ser::detail::field_name(m))
 						: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
-					res = apply_env_and_required(obj.[:m:], sub, seen_flags);
+					res = apply_env_and_required(obj.[:m:], sub, seen_flags, overlay);
 				}
 			}
 			else {
@@ -690,7 +688,7 @@ result<> apply_env_and_required(Obj& obj, std::string_view prefix, const std::ve
 }
 
 template<typename T>
-result<> parse_into(T& target, std::span<const std::string_view> args, std::string_view program) {
+result<> parse_into(T& target, std::span<const std::string_view> args, std::string_view program, bool overlay) {
 	std::vector<std::string> seen_flags;
 	std::vector<std::string_view> positionals;
 	bool stop_options = false;
@@ -777,7 +775,7 @@ result<> parse_into(T& target, std::span<const std::string_view> args, std::stri
 					if constexpr (!ser::detail::is_field_skipped(m)) {
 						using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
 						if constexpr (ser::detail::is_variant<FT>::value) {
-							sub_res = parse_subcommand_variant(target.[:m:], tok, args.subspan(i + 1), program);
+							sub_res = parse_subcommand_variant(target.[:m:], tok, args.subspan(i + 1), program, overlay);
 							parsed_subcommand = true;
 						}
 					}
@@ -816,11 +814,11 @@ result<> parse_into(T& target, std::span<const std::string_view> args, std::stri
 		return std::unexpected(error{ errc::unexpected_positional, std::format("unexpected positional argument '{}'", positionals[pos_idx]) });
 
 	if constexpr (has_subcommand) {
-		if (!parsed_subcommand)
+		if (!overlay && !parsed_subcommand)
 			return std::unexpected(error{ errc::missing_required, "missing subcommand" });
 	}
 
-	return apply_env_and_required(target, {}, seen_flags);
+	return apply_env_and_required(target, {}, seen_flags, overlay);
 }
 
 template<typename Obj>
@@ -832,7 +830,7 @@ void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::st
 			if constexpr (ser::detail::is_variant<FT>::value) {
 				std::visit([&](const auto& sub) {
 					using SubT = std::remove_cvref_t<decltype(sub)>;
-					out.push_back(to_kebab(ser::type_name_of<SubT>()));
+					out.push_back(to_kebab(subcommand_name<SubT>()));
 					std::vector<std::string> sub_pos;
 					encode_to_argv(sub, {}, out, sub_pos);
 					for (auto& p : sub_pos) out.push_back(std::move(p));
@@ -896,13 +894,13 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] result<> parse(T& target, std::span<const std::string_view> args, std::string_view program = "app") {
-	return detail::parse_into(target, args, program);
+	return detail::parse_into(target, args, program, true);
 }
 
 template<typename T>
 [[nodiscard]] result<T> parse(std::span<const std::string_view> args, std::string_view program = "app") {
 	T value{};
-	if (auto r = detail::parse_into(value, args, program); !r)
+	if (auto r = detail::parse_into(value, args, program, false); !r)
 		return std::unexpected(std::move(r.error()));
 	return value;
 }
@@ -916,13 +914,20 @@ template<typename T>
 		for (int i = 1; i < argc; ++i)
 			args.emplace_back(argv[i]);
 	}
-	return detail::parse_into(target, args, prog);
+	return detail::parse_into(target, args, prog, true);
 }
 
 template<typename T>
 [[nodiscard]] result<T> parse(int argc, const char* const* argv) {
+	std::string_view prog = argc > 0 && argv && argv[0] ? argv[0] : "app";
+	std::vector<std::string_view> args;
+	if (argc > 1) {
+		args.reserve(static_cast<size_t>(argc - 1));
+		for (int i = 1; i < argc; ++i)
+			args.emplace_back(argv[i]);
+	}
 	T value{};
-	if (auto r = parse(value, argc, argv); !r)
+	if (auto r = detail::parse_into(value, args, prog, false); !r)
 		return std::unexpected(std::move(r.error()));
 	return value;
 }
@@ -954,10 +959,9 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] result<T> from_argv(std::span<const std::string_view> args, std::string_view program = "app") {
-	T value{};
-	if (auto r = from_argv(value, args, program); !r)
-		return std::unexpected(std::move(r.error()));
-	return value;
+	auto r = arg::parse<T>(args, program);
+	if (!r) return std::unexpected(error{ errc::invalid_format, 0, std::move(r.error().message) });
+	return std::move(*r);
 }
 
 template<typename T>
@@ -969,10 +973,9 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] result<T> from_argv(int argc, const char* const* argv) {
-	T value{};
-	if (auto r = from_argv(value, argc, argv); !r)
-		return std::unexpected(std::move(r.error()));
-	return value;
+	auto r = arg::parse<T>(argc, argv);
+	if (!r) return std::unexpected(error{ errc::invalid_format, 0, std::move(r.error().message) });
+	return std::move(*r);
 }
 
 template<typename T>

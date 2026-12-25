@@ -24,9 +24,9 @@ public:
 	~mpsc_queue() { while (try_dequeue()); }
 
 	mpsc_queue(const mpsc_queue&) = delete;
-	mpsc_queue& operator=(const mpsc_queue&) = delete;
+	mpsc_queue& operator = (const mpsc_queue&) = delete;
 	mpsc_queue(mpsc_queue&&) = delete;
-	mpsc_queue& operator=(mpsc_queue&&) = delete;
+	mpsc_queue& operator = (mpsc_queue&&) = delete;
 
 	template<typename ...Args>
 	void enqueue(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
@@ -69,7 +69,9 @@ public:
 
 private:
 
-	struct alignas(std::hardware_destructive_interference_size) Slot {
+	static constexpr size_t kCacheLineSize = 64;
+
+	struct alignas(kCacheLineSize) Slot {
 		std::atomic_size_t sequence{ 0 };
 		alignas(T) std::array<std::byte, sizeof(T)> storage{};
 
@@ -95,8 +97,8 @@ private:
 		}
 	};
 
-	alignas(std::hardware_destructive_interference_size) std::atomic_size_t tail_{ 0 };
-	alignas(std::hardware_destructive_interference_size) std::atomic_size_t head_{ 0 };
+	alignas(kCacheLineSize) std::atomic_size_t tail_{ 0 };
+	alignas(kCacheLineSize) std::atomic_size_t head_{ 0 };
 
 	const size_t capacity_;
 	const size_t mask_;

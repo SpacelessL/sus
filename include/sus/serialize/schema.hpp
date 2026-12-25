@@ -281,12 +281,18 @@ struct schema_builder {
 
 	template<typename Tuple, size_t... Is>
 	void add_tuple_children(uint32_t id, std::index_sequence<Is...>) {
-		(out.types[id].children.push_back(add<std::tuple_element_t<Is, Tuple>>()), ...);
+		(([&] {
+			uint32_t cid = add<std::tuple_element_t<Is, Tuple>>();
+			out.types[id].children.push_back(cid);
+		}()), ...);
 	}
 
 	template<typename... Ts>
 	void add_variant_children(uint32_t id, std::variant<Ts...>*) {
-		(out.types[id].children.push_back(add<Ts>()), ...);
+		(([&] {
+			uint32_t cid = add<Ts>();
+			out.types[id].children.push_back(cid);
+		}()), ...);
 	}
 };
 

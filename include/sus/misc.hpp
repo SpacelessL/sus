@@ -1,8 +1,11 @@
 #pragma once
 
-#include <ranges>
+#include <algorithm>
+#include <array>
 #include <concepts>
-#include <regex>
+#include <ranges>
+#include <string_view>
+#include <tuple>
 #include <type_traits>
 
 namespace spaceless {
@@ -31,7 +34,7 @@ string_literal(const char(&)[N]) -> string_literal<N - 1>;
 
 template<typename... Args>
 [[nodiscard]] auto make_reference_range(Args&... args) {
-	return std::views::iota(0, int(sizeof...(args))) | std::views::transform([arr = std::vector{ &args... }](int i) -> decltype(auto) { return *arr[i]; });
+	return std::views::iota(0, int(sizeof...(args))) | std::views::transform([arr = std::array{ &args... }](int i) -> decltype(auto) { return *arr[i]; });
 }
 
 template<typename Head, typename ...>

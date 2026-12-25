@@ -115,7 +115,7 @@ public:
 		}
 
 		proxy&& operator << (auto&& arg) {
-			return operator()("{}", arg);
+			return operator () ("{}", arg);
 		}
 	};
 
@@ -169,6 +169,19 @@ for (bool sus_detail_log_ = !(uint8_t(lvl) < SUS_LOG_LEVEL || (lvl) < ::spaceles
 #define DLOG_IF(lvl, cond, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, cond, __VA_ARGS__)
 #define DLOG(lvl, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, true, __VA_ARGS__)
 #endif
+
+namespace detail {
+
+template<typename T>
+decltype(auto) dbg_log(const char* expr, T&& value, std::source_location loc = std::source_location::current()) {
+	if (logging::level() <= log_level::debug)
+		log_dispatcher(loc).get_proxy(log_level::debug)("{} = {}", expr, format_arg(value));
+	return std::forward<T>(value);
+}
+
+}
+
+#define DBG(expr) ::spaceless::detail::dbg_log(#expr, (expr))
 
 }
 
@@ -329,8 +342,8 @@ template<typename Fmt>
 template<typename Filter, typename Formatter, typename Writer>
 class pipeline_logger : public logger {
 public:
-	pipeline_logger(Filter filter, Formatter formatter, Writer writer)
-		: filter_(std::move(filter)), formatter_(std::move(formatter)), writer_(std::move(writer)) {}
+	pipeline_logger(Filter filter, Formatter formatter, Writer&& writer)
+		: filter_(std::move(filter)), formatter_(std::move(formatter)), writer_(std::forward<Writer>(writer)) {}
 
 	~pipeline_logger() override {
 		(void)writer_.finish();
@@ -383,13 +396,14 @@ struct log_pipeline {
 
 	template<io::ByteWriter Writer>
 	[[nodiscard]] std::unique_ptr<logger> operator | (Writer&& writer) && {
-		auto composed = std::move(transform)(std::forward<Writer>(writer));
-		return std::make_unique<pipeline_logger<Filter, Formatter, decltype(composed)>>(
-			std::move(filter), std::move(formatter), std::move(composed));
+		auto&& composed = std::move(transform)(std::forward<Writer>(writer));
+		using StoredWriter = std::conditional_t<std::is_lvalue_reference_v<decltype(composed)>, decltype(composed), std::remove_reference_t<decltype(composed)>>;
+		return std::make_unique<pipeline_logger<Filter, Formatter, StoredWriter>>(
+			std::move(filter), std::move(formatter), std::forward<decltype(composed)>(composed));
 	}
 
 	template<typename NextTransform>
-		requires (!io::ByteWriter<NextTransform>)
+	requires (!io::ByteWriter<NextTransform>)
 	[[nodiscard]] auto operator | (NextTransform next) && {
 		auto composed = [prev = std::move(transform), cur = std::move(next)](auto&& w) mutable {
 			return std::move(prev)(std::move(cur)(std::forward<decltype(w)>(w)));

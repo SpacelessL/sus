@@ -26,6 +26,7 @@ struct json_options {
 	int indent = 2;
 	bool ignore_unknown_fields = true;
 	bool allow_missing_fields = false;
+	int max_depth = 128;
 };
 
 template<io::ByteWriter W>
@@ -376,6 +377,8 @@ public:
 							return fail(errc::invalid_format, "invalid UTF-16 surrogate pair");
 						cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
 					}
+					else if (cp >= 0xDC00 && cp <= 0xDFFF)
+						return fail(errc::invalid_format, "unexpected lone UTF-16 low surrogate");
 					append_utf8(out, cp);
 					break;
 				}
@@ -428,10 +431,13 @@ public:
 
 	template<typename... Ts>
 	[[nodiscard]] status read_variant(std::variant<Ts...>& var) {
+		if (auto r = enter_depth(); !r) return r;
+		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		skip_ws();
 		if (auto r = expect_char('{'); !r) return r;
 		std::optional<size_t> idx;
 		bool got_value = false;
+		std::optional<std::string> deferred_value;
 		while (true) {
 			skip_ws();
 			if (auto c = peek_char(); c && *c == '}') {
@@ -449,13 +455,19 @@ public:
 				idx = i;
 			}
 			else if (key == "value") {
-				if (!idx) return fail(errc::invalid_format, "variant 'index' must precede 'value'");
-				status res;
-				[&]<size_t... Is>(std::index_sequence<Is...>) {
-					((Is == *idx ? (res = read_variant_alt<Is>(var), true) : false) || ...);
-				}(std::make_index_sequence<sizeof...(Ts)>{});
-				if (!res) return res;
-				got_value = true;
+				if (idx) {
+					status res;
+					[&]<size_t... Is>(std::index_sequence<Is...>) {
+						((Is == *idx ? (res = read_variant_alt<Is>(var), true) : false) || ...);
+					}(std::make_index_sequence<sizeof...(Ts)>{});
+					if (!res) return res;
+					got_value = true;
+				}
+				else {
+					std::string raw;
+					if (auto r = capture_value(raw); !r) return r;
+					deferred_value = std::move(raw);
+				}
 			}
 			else {
 				if (auto r = skip_value(); !r) return r;
@@ -466,13 +478,28 @@ public:
 			if (*sep == '}') break;
 			if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
 		}
-		if (!idx || !got_value)
+		if (!idx)
+			return fail(errc::missing_field, "incomplete variant object");
+		if (!got_value && deferred_value) {
+			io::span_reader sr(*deferred_value);
+			json_decoder<io::span_reader> sub(sr, opt_);
+			status res;
+			[&]<size_t... Is>(std::index_sequence<Is...>) {
+				((Is == *idx ? (res = sub.template read_variant_alt<Is>(var), true) : false) || ...);
+			}(std::make_index_sequence<sizeof...(Ts)>{});
+			if (!res) return fail(res.error(), sub.last_error(res.error()).message);
+			if (auto e = sub.ensure_eof(); !e) return fail(e.error(), "trailing data in variant value");
+			got_value = true;
+		}
+		if (!got_value)
 			return fail(errc::missing_field, "incomplete variant object");
 		return {};
 	}
 
 	template<typename T, size_t N>
 	[[nodiscard]] status read_fixed_array(std::array<T, N>& arr) {
+		if (auto r = enter_depth(); !r) return r;
+		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		skip_ws();
 		if (auto r = expect_char('['); !r) return r;
 		for (size_t i = 0; i < N; ++i) {
@@ -488,6 +515,8 @@ public:
 
 	template<typename Tuple>
 	[[nodiscard]] status read_tuple(Tuple& t) {
+		if (auto r = enter_depth(); !r) return r;
+		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		skip_ws();
 		if (auto r = expect_char('['); !r) return r;
 		status res;
@@ -512,6 +541,9 @@ public:
 	[[nodiscard]] status read_map(Map& m) {
 		using K = typename Map::key_type;
 		using V = typename Map::mapped_type;
+		static_assert(!std::is_same_v<K, std::string_view>, "Cannot deserialize map with non-owning std::string_view key");
+		if (auto r = enter_depth(); !r) return r;
+		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		m.clear();
 		skip_ws();
 		if constexpr (detail::StringLike<K>) {
@@ -567,6 +599,9 @@ public:
 	template<typename Set>
 	[[nodiscard]] status read_set(Set& s) {
 		using K = typename Set::key_type;
+		static_assert(!std::is_same_v<K, std::string_view>, "Cannot deserialize set with non-owning std::string_view key");
+		if (auto r = enter_depth(); !r) return r;
+		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		s.clear();
 		skip_ws();
 		if (auto r = expect_char('['); !r) return r;
@@ -590,6 +625,8 @@ public:
 	template<typename Seq>
 	[[nodiscard]] status read_sequence(Seq& seq) {
 		using E = std::ranges::range_value_t<Seq>;
+		if (auto r = enter_depth(); !r) return r;
+		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		seq.clear();
 		skip_ws();
 		if (auto r = expect_char('['); !r) return r;
@@ -612,6 +649,8 @@ public:
 
 	template<typename T>
 	[[nodiscard]] status read_struct(T& obj) {
+		if (auto r = enter_depth(); !r) return r;
+		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		skip_ws();
 		if (auto r = expect_char('{'); !r) return r;
 		constexpr size_t N = field_count<T>();
@@ -714,17 +753,27 @@ public:
 		return fail(errc::invalid_format, "trailing characters after JSON value");
 	}
 
+	[[nodiscard]] const json_options& options() const noexcept { return opt_; }
+
 	[[nodiscard]] error last_error(errc code) const {
 		return { code, static_cast<size_t>(pos_), error_msg_ };
 	}
 
-private:
 	template<size_t I, typename... Ts>
 	status read_variant_alt(std::variant<Ts...>& var) {
 		using Alt = std::variant_alternative_t<I, std::variant<Ts...>>;
 		Alt val{};
 		if (auto r = deserialize(*this, val); !r) return r;
 		var.template emplace<I>(std::move(val));
+		return {};
+	}
+
+private:
+	status enter_depth() {
+		if (++depth_ > opt_.max_depth) {
+			--depth_;
+			return fail(errc::limit_exceeded, "maximum JSON nesting depth exceeded");
+		}
 		return {};
 	}
 
@@ -866,7 +915,10 @@ private:
 				}
 				else {
 					if (*nc == '"') in_str = true;
-					else if (*nc == '{' || *nc == '[') ++depth;
+					else if (*nc == '{' || *nc == '[') {
+						if (++depth > opt_.max_depth)
+							return fail(errc::limit_exceeded, "maximum JSON nesting depth exceeded");
+					}
 					else if (*nc == '}' || *nc == ']') {
 						if (--depth == 0) return {};
 					}
@@ -895,6 +947,8 @@ private:
 			return read_string(dummy);
 		}
 		case '{': {
+			if (auto r = enter_depth(); !r) return r;
+			struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 			(void)next_char();
 			skip_ws();
 			if (auto p = peek_char(); p && *p == '}') { (void)next_char(); return {}; }
@@ -912,6 +966,8 @@ private:
 			}
 		}
 		case '[': {
+			if (auto r = enter_depth(); !r) return r;
+			struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 			(void)next_char();
 			skip_ws();
 			if (auto p = peek_char(); p && *p == ']') { (void)next_char(); return {}; }
@@ -941,6 +997,7 @@ private:
 
 	R& reader_;
 	json_options opt_;
+	int depth_ = 0;
 	bool has_peek_ = false;
 	char peek_ = 0;
 	uint64_t pos_ = 0;

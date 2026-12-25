@@ -71,6 +71,19 @@ consteval uint64_t any_type_hash() {
 }
 
 template<typename T>
+consteval bool is_any_serializable();
+
+template<typename Tuple, size_t... Is>
+consteval bool is_tuple_any_serializable(std::index_sequence<Is...>) {
+	return (is_any_serializable<std::tuple_element_t<Is, Tuple>>() && ...);
+}
+
+template<typename... Ts>
+consteval bool is_variant_any_serializable(std::variant<Ts...>*) {
+	return (is_any_serializable<Ts>() && ...);
+}
+
+template<typename T>
 consteval bool is_any_serializable() {
 	using U = std::remove_cvref_t<T>;
 	if constexpr (!std::default_initializable<U> || !std::move_constructible<U>)
@@ -83,14 +96,28 @@ consteval bool is_any_serializable() {
 		return true;
 	else if constexpr (ser::detail::is_optional<U>::value)
 		return is_any_serializable<typename U::value_type>();
+	else if constexpr (ser::detail::is_variant<U>::value)
+		return is_variant_any_serializable(static_cast<U*>(nullptr));
 	else if constexpr (ser::detail::is_std_array<U>::value)
 		return is_any_serializable<typename U::value_type>();
+	else if constexpr (ser::detail::is_pair<U>::value || ser::detail::is_tuple<U>::value)
+		return is_tuple_any_serializable<U>(std::make_index_sequence<std::tuple_size_v<U>>{});
 	else if constexpr (ser::detail::MapLike<U>)
 		return is_any_serializable<typename U::key_type>() && is_any_serializable<typename U::mapped_type>();
 	else if constexpr (ser::detail::SetLike<U> || ser::detail::SequenceContainer<U>)
 		return is_any_serializable<std::ranges::range_value_t<U>>();
-	else if constexpr (ser::detail::ReflectedStruct<U>)
-		return true;
+	else if constexpr (ser::detail::ReflectedStruct<U>) {
+		constexpr auto ctx = std::meta::access_context::unchecked();
+		bool ok = true;
+		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
+			if constexpr (!ser::detail::is_field_skipped(m)) {
+				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+				if constexpr (!is_any_serializable<FT>())
+					ok = false;
+			}
+		}
+		return ok;
+	}
 	else
 		return false;
 }
@@ -304,26 +331,26 @@ public:
 	}
 
 	template<typename T, typename U = std::decay_t<T>>
-		requires (!std::same_as<U, basic_any> && (!Copyable || std::is_copy_constructible_v<U>))
+	requires (!std::same_as<U, basic_any> && (!Copyable || std::is_copy_constructible_v<U>))
 	basic_any(T&& value) {
 		emplace<U>(std::forward<T>(value));
 	}
 
 	template<typename T, typename U = std::decay_t<T>>
-		requires (!std::same_as<U, basic_any> && (!Copyable || std::is_copy_constructible_v<U>))
+	requires (!std::same_as<U, basic_any> && (!Copyable || std::is_copy_constructible_v<U>))
 	basic_any& operator = (T&& value) {
 		emplace<U>(std::forward<T>(value));
 		return *this;
 	}
 
 	template<typename T, typename... Args>
-		requires (!Copyable || std::is_copy_constructible_v<T>)
-	T& emplace(Args&&... args) {
+	requires (!Copyable || std::is_copy_constructible_v<std::decay_t<T>>)
+	std::decay_t<T>& emplace(Args&&... args) {
 		using U = std::decay_t<T>;
 		(void)&detail::any_registrar<U, SboSize>::registered;
 		reset();
 		if constexpr (detail::any_use_sbo_v<U, SboSize>) {
-			T* p = std::construct_at(reinterpret_cast<U*>(storage_), std::forward<Args>(args)...);
+			U* p = std::construct_at(reinterpret_cast<U*>(storage_), std::forward<Args>(args)...);
 			vtable_ = detail::get_any_vtable<U, SboSize>();
 			return *p;
 		}
@@ -343,7 +370,7 @@ public:
 	}
 
 	[[nodiscard]] bool has_value() const noexcept { return vtable_ != nullptr; }
-	[[nodiscard]] explicit operator bool() const noexcept { return has_value(); }
+	[[nodiscard]] explicit operator bool () const noexcept { return has_value(); }
 
 	[[nodiscard]] std::string_view type_name() const noexcept {
 		return vtable_ ? vtable_->type_name : std::string_view{};
@@ -450,6 +477,9 @@ struct codec<basic_any<SboSize, Copyable>> {
 		auto f = spaceless::detail::find_any_factory(hash, SboSize);
 		if (!f || !f->decode_binary)
 			return std::unexpected(errc::unknown_type);
+		if constexpr (Copyable)
+			if (!f->vtable || !f->vtable->copy)
+				return std::unexpected(errc::unknown_type);
 		io::span_reader sr(payload);
 		spaceless::detail::byte_reader_ref ref(sr);
 		if (auto r = f->decode_binary(a.raw_storage(), SboSize, ref); !r) return r;
@@ -483,9 +513,12 @@ struct codec<basic_any<SboSize, Copyable>> {
 		auto f = spaceless::detail::find_any_factory(env->first, SboSize);
 		if (!f || !f->decode_json)
 			return std::unexpected(errc::unknown_type);
+		if constexpr (Copyable)
+			if (!f->vtable || !f->vtable->copy)
+				return std::unexpected(errc::unknown_type);
 		io::span_reader sr(env->second);
 		spaceless::detail::byte_reader_ref ref(sr);
-		if (auto r = f->decode_json(a.raw_storage(), SboSize, ref, {}); !r) return r;
+		if (auto r = f->decode_json(a.raw_storage(), SboSize, ref, dec.options()); !r) return r;
 		a.adopt(f->vtable);
 		return {};
 	}

@@ -9,7 +9,7 @@ public:
 	sub_progress_bar(progress_bar* p, double weight) : p_(p), owner_(p->weak_from_this().lock()), weight_(weight) {}
 	virtual bool cancelled() const override { return p_->cancelled(); }
 	virtual void cancel() override { p_->cancel(); }
-	virtual void set_range(double min, double max) override { min_ = min; max_ = max; }
+	virtual void set_range(double min, double max) override { min_ = min; max_ = max; value_.store(min, std::memory_order_release); }
 	virtual double min() const override { return min_; }
 	virtual double max() const override { return max_; }
 	virtual void add(double value) override { value_.fetch_add(value, std::memory_order_release); p_->add(value / (max_ - min_) * weight_); }
@@ -22,7 +22,7 @@ private:
 	progress_bar* p_;
 	std::shared_ptr<progress_bar> owner_;
 	double min_ = 0, max_ = 1, weight_ = 1;
-	std::atomic<double> value_;
+	std::atomic<double> value_ = 0;
 };
 
 void progress_bar::set_range(double min, double max) {

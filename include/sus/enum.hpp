@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cctype>
 #include <cstddef>
 #include <format>
 #include <meta>
@@ -46,16 +45,18 @@ namespace detail {
 
 template<typename T>
 consteval bool has_bit_flags_annotation() {
-	if constexpr (std::is_enum_v<T>)
-		return !std::meta::annotations_of_with_type(^^T, ^^bit_flags_t).empty();
+	using U = std::remove_cv_t<T>;
+	if constexpr (std::is_enum_v<U>)
+		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^bit_flags_t).empty();
 	else
 		return false;
 }
 
 template<Enum E>
 consteval size_t enum_visible_count() {
+	using U = std::remove_cv_t<E>;
 	size_t n = 0;
-	for (auto e : std::meta::enumerators_of(^^E))
+	for (auto e : std::meta::enumerators_of(std::meta::dealias(^^U)))
 		if (std::meta::annotations_of_with_type(e, ^^enum_ignore_t).empty())
 			++n;
 	return n;
@@ -70,21 +71,23 @@ consteval std::string_view enumerator_name(std::meta::info e) {
 
 template<Enum E>
 struct enum_meta {
-	static constexpr size_t count = enum_visible_count<E>();
+	using U = std::remove_cv_t<E>;
+	static constexpr auto refl = std::meta::dealias(^^U);
+	static constexpr size_t count = enum_visible_count<U>();
 
-	static constexpr std::array<std::pair<E, std::string_view>, count> entries = [] {
-		std::array<std::pair<E, std::string_view>, count> arr{};
+	static constexpr std::array<std::pair<U, std::string_view>, count> entries = [] {
+		std::array<std::pair<U, std::string_view>, count> arr{};
 		size_t i = 0;
-		for (auto e : std::meta::enumerators_of(^^E)) {
+		for (auto e : std::meta::enumerators_of(refl)) {
 			if (!std::meta::annotations_of_with_type(e, ^^enum_ignore_t).empty())
 				continue;
-			arr[i++] = { std::meta::extract<E>(e), enumerator_name<E>(e) };
+			arr[i++] = { std::meta::extract<U>(e), enumerator_name<U>(e) };
 		}
 		return arr;
 	}();
 
-	static constexpr std::array<E, count> values = [] {
-		std::array<E, count> arr{};
+	static constexpr std::array<U, count> values = [] {
+		std::array<U, count> arr{};
 		for (size_t i = 0; i < count; ++i)
 			arr[i] = entries[i].first;
 		return arr;
@@ -97,18 +100,18 @@ struct enum_meta {
 		return arr;
 	}();
 
-	static constexpr std::array<std::pair<E, std::string_view>, count> greedy_flags = [] {
-		using U = std::make_unsigned_t<std::underlying_type_t<E>>;
+	static constexpr std::array<std::pair<U, std::string_view>, count> greedy_flags = [] {
+		using Unsigned = std::make_unsigned_t<std::underlying_type_t<U>>;
 		auto arr = entries;
 		std::stable_sort(arr.begin(), arr.end(), [](const auto& a, const auto& b) {
-			return std::popcount(static_cast<U>(std::to_underlying(a.first)))
-				> std::popcount(static_cast<U>(std::to_underlying(b.first)));
+			return std::popcount(static_cast<Unsigned>(std::to_underlying(a.first)))
+				> std::popcount(static_cast<Unsigned>(std::to_underlying(b.first)));
 		});
 		return arr;
 	}();
 
-	static constexpr std::string_view type_name = std::meta::has_identifier(^^E)
-		? std::meta::identifier_of(^^E)
+	static constexpr std::string_view type_name = std::meta::has_identifier(refl)
+		? std::meta::identifier_of(refl)
 		: std::string_view{};
 };
 
@@ -234,7 +237,7 @@ template<Enum E>
 }
 
 template<Enum E, typename Pred>
-	requires std::predicate<Pred, char, char>
+requires std::predicate<Pred, char, char>
 [[nodiscard]] constexpr std::optional<E> enum_cast(std::string_view name, Pred&& eq) noexcept {
 	for (const auto& [v, n] : detail::enum_meta<E>::entries)
 		if (detail::sv_equal(n, name, eq)) return v;
@@ -257,7 +260,7 @@ template<Enum E>
 }
 
 template<Enum E, typename Pred>
-	requires std::predicate<Pred, char, char>
+requires std::predicate<Pred, char, char>
 [[nodiscard]] constexpr bool enum_contains(std::string_view name, Pred&& eq) noexcept {
 	return enum_cast<E>(name, std::forward<Pred>(eq)).has_value();
 }
@@ -318,15 +321,16 @@ template<BitFlags E>
 }
 
 template<BitFlags E, typename Pred = std::equal_to<char>>
-	requires std::predicate<Pred, char, char>
+requires std::predicate<Pred, char, char>
 [[nodiscard]] constexpr std::optional<E> enum_flags_cast(std::string_view str, Pred&& eq = {}) noexcept {
 	using U = std::make_unsigned_t<std::underlying_type_t<E>>;
 	str = detail::trim_sv(str);
 	if (str.empty()) return std::nullopt;
 	U acc = 0;
-	while (!str.empty()) {
+	while (true) {
 		size_t bar = str.find('|');
 		std::string_view token = detail::trim_sv(bar == std::string_view::npos ? str : str.substr(0, bar));
+		if (token.empty()) return std::nullopt;
 		auto v = enum_cast<E>(token, eq);
 		if (!v) return std::nullopt;
 		acc |= static_cast<U>(std::to_underlying(*v));
@@ -383,7 +387,7 @@ public:
 }
 
 template<spaceless::Enum E, typename CharT>
-	requires std::same_as<CharT, char>
+requires std::same_as<CharT, char>
 struct std::formatter<E, CharT> {
 	enum class mode : uint8_t { name, qualified, decimal };
 	mode m = mode::name;

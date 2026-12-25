@@ -56,7 +56,7 @@ struct write_pipeline {
 	Transform transform;
 
 	template<typename NextTransform>
-		requires (!io::ByteWriter<NextTransform>)
+	requires (!io::ByteWriter<NextTransform>)
 	[[nodiscard]] auto operator | (NextTransform next) && {
 		auto composed = [prev = std::move(transform), cur = std::move(next)](auto&& w) mutable {
 			return std::move(prev)(std::move(cur)(std::forward<decltype(w)>(w)));
@@ -129,7 +129,7 @@ struct write_source {
 	std::tuple<const Ts&...> values;
 
 	template<typename FormatTag>
-		requires (std::is_same_v<FormatTag, binary_tag> || std::is_same_v<FormatTag, json_tag> || std::is_same_v<FormatTag, text_tag>)
+	requires (std::is_same_v<FormatTag, binary_tag> || std::is_same_v<FormatTag, json_tag> || std::is_same_v<FormatTag, text_tag>)
 	[[nodiscard]] auto operator | (FormatTag fmt) && {
 		auto identity = [](auto&& w) -> decltype(auto) { return std::forward<decltype(w)>(w); };
 		return write_pipeline<FormatTag, decltype(identity), Ts...>{
@@ -170,13 +170,13 @@ struct read_source {
 	Reader reader;
 
 	template<typename FormatTag>
-		requires (std::is_same_v<FormatTag, binary_tag> || std::is_same_v<FormatTag, json_tag>)
+	requires (std::is_same_v<FormatTag, binary_tag> || std::is_same_v<FormatTag, json_tag>)
 	[[nodiscard]] auto operator | (FormatTag fmt) && {
 		return read_format_pipeline<Reader, FormatTag>{ std::move(reader), fmt };
 	}
 
 	template<typename Transform>
-		requires (!std::is_same_v<Transform, binary_tag> && !std::is_same_v<Transform, json_tag>)
+	requires (!std::is_same_v<Transform, binary_tag> && !std::is_same_v<Transform, json_tag>)
 	[[nodiscard]] auto operator | (Transform transform) && {
 		auto next = std::move(transform)(std::move(reader));
 		return read_source<decltype(next)>{ std::move(next) };

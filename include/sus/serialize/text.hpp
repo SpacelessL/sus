@@ -24,6 +24,9 @@ namespace spaceless {
 template<typename T>
 struct is_text_formattable : std::false_type {};
 
+template<typename T>
+struct disable_auto_formatter : std::false_type {};
+
 namespace ser {
 
 struct text_options {
@@ -41,6 +44,60 @@ consteval bool has_formattable_annotation() {
 	else
 		return false;
 }
+
+template<typename T>
+consteval bool is_in_std_namespace() {
+	using U = std::remove_cvref_t<T>;
+	constexpr auto r = std::meta::dealias(^^U);
+	if constexpr (std::meta::has_parent(r)) {
+		auto p = std::meta::parent_of(r);
+		while (p != ^^::) {
+			if (p == ^^std) return true;
+			if (!std::meta::has_parent(p)) break;
+			p = std::meta::parent_of(p);
+		}
+	}
+	return false;
+}
+
+template<typename T>
+consteval bool is_text_serializable() {
+	using U = std::remove_cvref_t<T>;
+	if constexpr (std::is_pointer_v<U>)
+		return false;
+	else if constexpr (has_custom_codec<U>())
+		return true;
+	else if constexpr (std::is_same_v<U, bool> || std::is_arithmetic_v<U> || std::is_enum_v<U> || StringLike<U> || ByteVector<U>)
+		return true;
+	else if constexpr (is_optional<U>::value)
+		return is_text_serializable<typename U::value_type>();
+	else if constexpr (is_std_array<U>::value)
+		return is_text_serializable<typename U::value_type>();
+	else if constexpr (MapLike<U>)
+		return is_text_serializable<typename U::key_type>() && is_text_serializable<typename U::mapped_type>();
+	else if constexpr (SetLike<U> || SequenceContainer<U>)
+		return is_text_serializable<std::ranges::range_value_t<U>>();
+	else if constexpr (ReflectedStruct<U>) {
+		constexpr auto ctx = std::meta::access_context::unchecked();
+		bool ok = true;
+		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
+			if constexpr (!is_field_skipped(m)) {
+				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+				if constexpr (!is_text_serializable<FT>())
+					ok = false;
+			}
+		}
+		return ok;
+	}
+	else
+		return false;
+}
+
+template<typename T>
+concept AutoTextSerializable = std::is_class_v<T>
+	&& !is_in_std_namespace<T>()
+	&& ReflectedStruct<T>
+	&& is_text_serializable<T>();
 
 template<typename OutIt>
 class out_iter_writer {
@@ -64,7 +121,15 @@ private:
 }
 
 template<typename T>
-inline constexpr bool is_text_formattable_v = is_text_formattable<T>::value || detail::has_formattable_annotation<T>();
+#ifdef SUS_ENABLE_AUTO_FORMATTER
+inline constexpr bool is_text_formattable_v = !disable_auto_formatter<T>::value
+	&& (is_text_formattable<T>::value
+		|| detail::has_formattable_annotation<T>()
+		|| detail::AutoTextSerializable<T>);
+#else
+inline constexpr bool is_text_formattable_v = is_text_formattable<T>::value
+	|| detail::has_formattable_annotation<T>();
+#endif
 
 template<typename T>
 concept TextFormattable = std::is_class_v<T> && is_text_formattable_v<T>;
@@ -298,6 +363,16 @@ template<typename T>
 }
 
 }
+
+namespace detail {
+
+template<typename T>
+	requires (ser::detail::is_text_serializable<T>())
+struct format_arg_hook<T> {
+	static auto wrap(const T& x) noexcept { return ser::as_text(x); }
+};
+
+}
 }
 
 template<typename T>
@@ -354,8 +429,9 @@ struct std::formatter<spaceless::ser::json_wrapper<T>> {
 	}
 };
 
-template<spaceless::ser::TextFormattable T>
-struct std::formatter<T> {
+template<spaceless::ser::TextFormattable T, typename CharT>
+	requires std::same_as<CharT, char>
+struct std::formatter<T, CharT> {
 	bool pretty = false;
 
 	template<class ParseContext>

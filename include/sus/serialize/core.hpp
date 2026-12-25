@@ -2,10 +2,12 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <meta>
 #include <optional>
 #include <ranges>
@@ -65,6 +67,20 @@ struct rename {
 
 template<typename T>
 struct codec;
+
+template<>
+struct codec<std::filesystem::path> {
+	using wire_type = std::string;
+	static wire_type to_wire(const std::filesystem::path& p) { return p.string(); }
+	static std::filesystem::path from_wire(const wire_type& s) { return std::filesystem::path(s); }
+};
+
+template<typename Rep, typename Period>
+struct codec<std::chrono::duration<Rep, Period>> {
+	using wire_type = Rep;
+	static wire_type to_wire(const std::chrono::duration<Rep, Period>& d) noexcept { return d.count(); }
+	static std::chrono::duration<Rep, Period> from_wire(const wire_type& r) noexcept { return std::chrono::duration<Rep, Period>(r); }
+};
 
 template<typename T>
 struct field_info {

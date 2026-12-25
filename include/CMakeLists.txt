@@ -20,6 +20,7 @@ add_library(sus
 	sus/serialize/json.hpp
 	sus/serialize/text.hpp
 	sus/serialize/pipeline.hpp
+	sus/serialize/cli.hpp
 	sus/any.hpp
 	sus/any.cpp
 	sus/macro.hpp

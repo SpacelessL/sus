@@ -6,3 +6,4 @@
 #include "serialize/json.hpp"
 #include "serialize/text.hpp"
 #include "serialize/pipeline.hpp"
+#include "serialize/cli.hpp"

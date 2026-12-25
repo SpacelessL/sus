@@ -17,11 +17,24 @@ struct assert_error : std::runtime_error {
 };
 
 namespace detail {
+template<typename T>
+struct format_arg_hook {
+	static const T& wrap(const T& x) noexcept { return x; }
+};
+
+template<typename T>
+decltype(auto) format_arg(const T& x) noexcept {
+	if constexpr (std::formattable<std::remove_cvref_t<T>, char>)
+		return (x);
+	else
+		return format_arg_hook<std::remove_cvref_t<T>>::wrap(x);
+}
+
 std::string get_error_reason(std::string_view reason, auto&&... args) { return (std::format("{}{}", reason, sizeof...(args) ? "\n\twherein:" : "") + ... + args); }
 [[noreturn]] void report_error(std::string_view assertion, std::string_view reason = "", std::stacktrace trace = std::stacktrace::current(), std::source_location loc = std::source_location::current());
 }
 
-#define SHOW(x) std::format("{}:\t{}", #x, x)
+#define SHOW(x) std::format("{}:\t{}", #x, ::spaceless::detail::format_arg(x))
 
 #define SUS_DETAIL_SHOW_ARG(x) , "\n\t\t" + SHOW(x)
 #define SUS_DETAIL_SHOW_ARGS(...) FOR_EACH(SUS_DETAIL_SHOW_ARG, __VA_ARGS__)

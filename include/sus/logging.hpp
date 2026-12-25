@@ -108,9 +108,9 @@ public:
 		std::string message;
 
 		template<typename ...Args>
-		proxy&& operator () (const std::format_string<Args...>& fmt, Args&&... vars) {
+		proxy&& operator () (std::format_string<decltype(detail::format_arg(std::declval<const Args&>()))...> fmt, Args&&... vars) {
 			if (!dispatcher || logging::level() > level) return std::move(*this);
-			std::format_to(std::back_inserter(message), fmt, std::forward<Args>(vars)...);
+			std::format_to(std::back_inserter(message), fmt, detail::format_arg(vars)...);
 			return std::move(*this);
 		}
 
@@ -125,9 +125,9 @@ public:
 	proxy get_proxy(log_level level) noexcept { return { this, level }; }
 
 	template<typename ...Args>
-	void log(log_level level, const std::format_string<Args...>& fmt, Args&&... vars) {
+	void log(log_level level, std::format_string<decltype(detail::format_arg(std::declval<const Args&>()))...> fmt, Args&&... vars) {
 		if (logging::level() > level) return;
-		dispatch(level, std::format(fmt, std::forward<Args>(vars)...));
+		dispatch(level, std::format(fmt, detail::format_arg(vars)...));
 	}
 
 private:

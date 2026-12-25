@@ -382,8 +382,9 @@ public:
 
 }
 
-template<spaceless::Enum E>
-struct std::formatter<E> {
+template<spaceless::Enum E, typename CharT>
+	requires std::same_as<CharT, char>
+struct std::formatter<E, CharT> {
 	enum class mode : uint8_t { name, qualified, decimal };
 	mode m = mode::name;
 

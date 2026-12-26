@@ -395,8 +395,7 @@ struct log_pipeline {
 	template<io::ByteWriter Writer>
 	[[nodiscard]] std::unique_ptr<logger> operator | (Writer&& writer) && {
 		auto&& composed = std::move(transform)(std::forward<Writer>(writer));
-		using StoredWriter = std::conditional_t<std::is_lvalue_reference_v<decltype(composed)>, decltype(composed), std::remove_reference_t<decltype(composed)>>;
-		return std::make_unique<pipeline_logger<Filter, Formatter, StoredWriter>>(
+		return std::make_unique<pipeline_logger<Filter, Formatter, io::stored_stream_t<decltype(composed)>>>(
 			std::move(filter), std::move(formatter), std::forward<decltype(composed)>(composed));
 	}
 

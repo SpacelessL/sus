@@ -70,6 +70,7 @@ public:
 			std::memcpy(data_.data() + old_size, bytes.data(), bytes.size());
 		return {};
 	}
+	status write(std::string_view sv) { return write(as_bytes(sv)); }
 
 	result<std::byte*> reserve(size_t n) {
 		reserved_base_ = data_.size();
@@ -104,6 +105,7 @@ public:
 		data_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 		return {};
 	}
+	status write(std::string_view sv) { return write(as_bytes(sv)); }
 
 	result<std::byte*> reserve(size_t n) {
 		reserved_base_ = data_.size();
@@ -198,6 +200,7 @@ public:
 	[[nodiscard]] uint64_t bytes_written() const noexcept { return bytes_written_; }
 
 	status write(std::span<const std::byte> bytes) noexcept;
+	status write(std::string_view sv) noexcept { return write(as_bytes(sv)); }
 	status flush() noexcept;
 	status finish() noexcept { return flush(); }
 
@@ -245,6 +248,7 @@ public:
 	[[nodiscard]] native_handle_t native_handle() const noexcept { return file_.native_handle(); }
 
 	status write(std::span<const std::byte> bytes);
+	status write(std::string_view sv) { return write(as_bytes(sv)); }
 	status flush() noexcept { return file_.flush(); }
 	status finish() noexcept { return file_.finish(); }
 
@@ -260,9 +264,13 @@ private:
 	exponential_rate_limiter<> retry_limiter_;
 };
 
+template<typename T>
+using stored_stream_t = std::conditional_t<std::is_lvalue_reference_v<T>, T, std::remove_reference_t<T>>;
+
 template<typename W>
 requires ByteWriter<std::remove_reference_t<W>>
 class buffered_writer {
+	static_assert(!std::is_rvalue_reference_v<W>, "buffered_writer cannot store an rvalue reference");
 public:
 	explicit buffered_writer(W&& inner, size_t capacity = 64ull << 10)
 		: inner_(std::forward<W>(inner)), buf_(capacity > 0 ? capacity : 4096) {}
@@ -291,6 +299,7 @@ public:
 		pos_ = bytes.size();
 		return {};
 	}
+	status write(std::string_view sv) { return write(as_bytes(sv)); }
 
 	result<std::byte*> reserve(size_t n) {
 		if (n > buf_.size() - pos_) {
@@ -336,12 +345,49 @@ private:
 
 template<typename W>
 requires ByteWriter<std::remove_reference_t<W>>
-buffered_writer(W&&, size_t = 64ull << 10) -> buffered_writer<W>;
+buffered_writer(W&&, size_t = 64ull << 10) -> buffered_writer<stored_stream_t<W>>;
+
+template<typename Fn>
+struct stage {
+	Fn fn;
+
+	template<typename S>
+	[[nodiscard]] decltype(auto) operator () (S&& s) && {
+		return std::move(fn)(std::forward<S>(s));
+	}
+
+	template<typename S>
+	[[nodiscard]] decltype(auto) operator () (S&& s) const& {
+		return fn(std::forward<S>(s));
+	}
+};
+
+template<typename Fn>
+[[nodiscard]] constexpr auto make_stage(Fn&& fn) {
+	return stage<std::decay_t<Fn>>{ std::forward<Fn>(fn) };
+}
+
+template<typename A, typename B>
+[[nodiscard]] constexpr auto operator | (stage<A> first, stage<B> second) {
+	return make_stage([a = std::move(first.fn), b = std::move(second.fn)](auto&& sink) mutable {
+		return std::move(a)(std::move(b)(std::forward<decltype(sink)>(sink)));
+	});
+}
+
+template<typename Fn, ByteWriter W>
+[[nodiscard]] constexpr auto operator | (stage<Fn> st, W&& writer) {
+	return std::move(st.fn)(std::forward<W>(writer));
+}
+
+template<ByteReader R, typename Fn>
+[[nodiscard]] constexpr auto operator | (R&& reader, stage<Fn> st) {
+	return std::move(st.fn)(std::forward<R>(reader));
+}
 
 [[nodiscard]] inline auto buffered(size_t capacity = 64ull << 10) noexcept {
-	return [capacity](auto&& w) {
-		return buffered_writer<decltype(w)>(std::forward<decltype(w)>(w), capacity);
-	};
+	return make_stage([capacity](auto&& w) {
+		return buffered_writer<stored_stream_t<decltype(w)>>(std::forward<decltype(w)>(w), capacity);
+	});
 }
 
 }

@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "platform.hpp"
 #include "rate_limit.hpp"
 
 namespace spaceless::io {
@@ -157,13 +158,8 @@ private:
 	size_t pos_ = 0;
 };
 
-#if defined(_WIN32)
-using native_handle_t = void*;
-inline constexpr native_handle_t invalid_handle = nullptr;
-#else
-using native_handle_t = int;
-inline constexpr native_handle_t invalid_handle = -1;
-#endif
+using native_handle_t = platform::native_handle_t;
+inline constexpr native_handle_t invalid_handle = platform::invalid_handle;
 
 bool raw_write_all(native_handle_t handle, const char* data, size_t size) noexcept;
 void raw_write_stderr(const char* data, size_t size) noexcept;

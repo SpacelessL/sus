@@ -330,13 +330,11 @@ void logging::flush() noexcept {
 		mgr->await_flush();
 }
 
-#if !defined(_WIN32)
 namespace detail {
-int emergency_file_fd() noexcept {
+platform::native_handle_t emergency_file_handle() noexcept {
 	return g_emergency_file.load(std::memory_order_acquire);
 }
 }
-#endif
 
 void logging::emergency_write(std::string_view message) noexcept {
 	if (message.empty()) return;

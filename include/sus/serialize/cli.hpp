@@ -194,22 +194,7 @@ inline std::string suggest_option(std::string_view bad, const std::vector<std::s
 }
 
 inline std::optional<std::string> get_env_var(std::string_view name) {
-	if (name.empty()) return std::nullopt;
-	std::string key(name);
-#if defined(_WIN32)
-	char* buf = nullptr;
-	size_t len = 0;
-	if (_dupenv_s(&buf, &len, key.c_str()) == 0 && buf) {
-		std::string val(buf);
-		std::free(buf);
-		return val;
-	}
-	return std::nullopt;
-#else
-	if (const char* v = std::getenv(key.c_str()))
-		return std::string(v);
-	return std::nullopt;
-#endif
+	return platform::get_env(name);
 }
 
 template<typename T>

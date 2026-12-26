@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sus/platform.hpp"
 #include "sus/io.hpp"
 #include "sus/logging.hpp"
 #include "sus/crash_handler.hpp"

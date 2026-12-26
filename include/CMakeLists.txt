@@ -3,6 +3,7 @@ add_library(sus
 	sus/arguments.hpp
 	sus/misc.hpp
 	sus/benchmark.hpp
+	sus/platform.hpp
 	sus/io.hpp
 	sus/io.cpp
 	sus/logging.hpp
@@ -49,5 +50,14 @@ elseif(MSVC)
 endif()
 
 if(WIN32)
+	target_sources(sus PRIVATE
+		sus/platform_windows.cpp
+		sus/crash_handler_windows.cpp
+	)
 	target_link_libraries(sus PRIVATE dbghelp)
+else()
+	target_sources(sus PRIVATE
+		sus/platform_unix.cpp
+		sus/crash_handler_unix.cpp
+	)
 endif()

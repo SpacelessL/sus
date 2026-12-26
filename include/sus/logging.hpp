@@ -38,6 +38,7 @@ class logger {
 public:
 	virtual void log(const log_record& record) noexcept = 0;
 	virtual void flush() noexcept {}
+	virtual void emergency_flush() noexcept {}
 	void set_level(log_level l) noexcept { level_.store(l, std::memory_order_relaxed); }
 	[[nodiscard]] log_level level() const noexcept { return level_.load(std::memory_order_relaxed); }
 	[[nodiscard]] bool should_log(log_level l) const noexcept { return l >= level(); }

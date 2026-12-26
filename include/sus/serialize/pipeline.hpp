@@ -106,7 +106,8 @@ struct write_pipeline {
 		io::file_writer fw(tag.path);
 		if (!fw.valid())
 			return std::unexpected(error{ errc::io_error, 0, "failed to open file for writing" });
-		return std::move(*this).run(fw);
+		io::buffered_writer bw(fw);
+		return std::move(*this).run(bw);
 	}
 
 	[[nodiscard]] result<std::vector<std::byte>> operator | (to_buffer_tag) && {

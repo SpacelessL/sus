@@ -260,4 +260,88 @@ private:
 	exponential_rate_limiter<> retry_limiter_;
 };
 
+template<typename W>
+requires ByteWriter<std::remove_reference_t<W>>
+class buffered_writer {
+public:
+	explicit buffered_writer(W&& inner, size_t capacity = 64ull << 10)
+		: inner_(std::forward<W>(inner)), buf_(capacity > 0 ? capacity : 4096) {}
+
+	buffered_writer(const buffered_writer&) = delete;
+	buffered_writer& operator = (const buffered_writer&) = delete;
+	buffered_writer(buffered_writer&& rhs) noexcept
+		: inner_(std::forward<W>(rhs.inner_)), buf_(std::move(rhs.buf_)), pos_(std::exchange(rhs.pos_, 0)) {}
+	buffered_writer& operator = (buffered_writer&&) = delete;
+
+	~buffered_writer() {
+		if (pos_ > 0) (void)flush_buffer();
+	}
+
+	status write(std::span<const std::byte> bytes) {
+		if (bytes.empty()) return {};
+		if (bytes.size() <= buf_.size() - pos_) {
+			std::memcpy(buf_.data() + pos_, bytes.data(), bytes.size());
+			pos_ += bytes.size();
+			return {};
+		}
+		if (auto r = flush_buffer(); !r) return r;
+		if (bytes.size() >= buf_.size())
+			return inner_.write(bytes);
+		std::memcpy(buf_.data(), bytes.data(), bytes.size());
+		pos_ = bytes.size();
+		return {};
+	}
+
+	result<std::byte*> reserve(size_t n) {
+		if (n > buf_.size() - pos_) {
+			if (auto r = flush_buffer(); !r) return std::unexpected(r.error());
+			if (n > buf_.size()) buf_.resize(n);
+		}
+		return buf_.data() + pos_;
+	}
+
+	void advance(size_t n) noexcept {
+		pos_ += n;
+	}
+
+	status flush() {
+		if (auto r = flush_buffer(); !r) return r;
+		return inner_.flush();
+	}
+
+	status finish() {
+		if (auto r = flush_buffer(); !r) return r;
+		return inner_.finish();
+	}
+
+	[[nodiscard]] std::span<const std::byte> pending() const noexcept {
+		return { buf_.data(), pos_ };
+	}
+
+	[[nodiscard]] auto& inner() noexcept { return inner_; }
+	[[nodiscard]] const auto& inner() const noexcept { return inner_; }
+
+private:
+	status flush_buffer() {
+		if (pos_ == 0) return {};
+		auto r = inner_.write({ buf_.data(), pos_ });
+		pos_ = 0;
+		return r;
+	}
+
+	W inner_;
+	std::vector<std::byte> buf_;
+	size_t pos_ = 0;
+};
+
+template<typename W>
+requires ByteWriter<std::remove_reference_t<W>>
+buffered_writer(W&&, size_t = 64ull << 10) -> buffered_writer<W>;
+
+[[nodiscard]] inline auto buffered(size_t capacity = 64ull << 10) noexcept {
+	return [capacity](auto&& w) {
+		return buffered_writer<decltype(w)>(std::forward<decltype(w)>(w), capacity);
+	};
+}
+
 }

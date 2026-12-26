@@ -4,6 +4,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -259,12 +260,20 @@ std::expected<T, std::string> parse_scalar(std::string_view sv) {
 	}
 	else if constexpr (is_duration<U>::value) {
 		size_t num_end = 0;
-		while (num_end < sv.size() && ((sv[num_end] >= '0' && sv[num_end] <= '9') || sv[num_end] == '.' || sv[num_end] == '-'))
+		if (num_end < sv.size() && (sv[num_end] == '-' || sv[num_end] == '+')) ++num_end;
+		while (num_end < sv.size() && ((sv[num_end] >= '0' && sv[num_end] <= '9') || sv[num_end] == '.'))
 			++num_end;
+		if (num_end < sv.size() && (sv[num_end] == 'e' || sv[num_end] == 'E')) {
+			size_t exp_pos = num_end + 1;
+			if (exp_pos < sv.size() && (sv[exp_pos] == '+' || sv[exp_pos] == '-')) ++exp_pos;
+			size_t digits = 0;
+			while (exp_pos < sv.size() && sv[exp_pos] >= '0' && sv[exp_pos] <= '9') { ++exp_pos; ++digits; }
+			if (digits > 0) num_end = exp_pos;
+		}
 		if (num_end == 0) return std::unexpected(std::format("invalid duration '{}'", sv));
 		double val = 0;
 		auto [p, ec] = std::from_chars(sv.data(), sv.data() + num_end, val);
-		if (ec != std::errc{} || p != sv.data() + num_end)
+		if (ec != std::errc{} || p != sv.data() + num_end || !std::isfinite(val))
 			return std::unexpected(std::format("invalid duration '{}'", sv));
 		auto unit = sv.substr(num_end);
 		double seconds = 0;
@@ -275,7 +284,22 @@ std::expected<T, std::string> parse_scalar(std::string_view sv) {
 		else if (unit == "m") seconds = val * 60.0;
 		else if (unit == "h") seconds = val * 3600.0;
 		else return std::unexpected(std::format("unknown duration unit '{}'", unit));
-		return std::chrono::duration_cast<U>(std::chrono::duration<double>(seconds));
+		if (!std::isfinite(seconds))
+			return std::unexpected(std::format("duration out of range '{}'", sv));
+		using Rep = typename U::rep;
+		using Period = typename U::period;
+		double ticks = seconds * (static_cast<double>(Period::den) / static_cast<double>(Period::num));
+		if (!std::isfinite(ticks))
+			return std::unexpected(std::format("duration out of range '{}'", sv));
+		if constexpr (std::is_integral_v<Rep>) {
+			double lo = static_cast<double>(std::numeric_limits<Rep>::min());
+			double hi = static_cast<double>(std::numeric_limits<Rep>::max());
+			if (ticks < lo || ticks >= hi)
+				return std::unexpected(std::format("duration out of range '{}'", sv));
+			return U(static_cast<Rep>(std::llround(ticks)));
+		}
+		else
+			return U(static_cast<Rep>(ticks));
 	}
 	else if constexpr (ser::detail::HasCodecFromWire<U>) {
 		auto w = parse_scalar<typename ser::codec<U>::wire_type>(sv);
@@ -622,10 +646,15 @@ result<> parse_subcommand_variant(std::variant<Ts...>& var, std::string_view cmd
 		auto name = to_kebab(subcommand_name<Ts>());
 		if (flag_name_eq(name, cmd_name)) {
 			matched = true;
-			Ts sub{};
 			std::string sub_prog = std::string(program) + " " + name;
-			res = parse_into(sub, rest, sub_prog, overlay);
-			if (res) var.template emplace<Ts>(std::move(sub));
+			if (overlay && std::holds_alternative<Ts>(var)) {
+				res = parse_into(std::get<Ts>(var), rest, sub_prog, true);
+			}
+			else {
+				Ts sub{};
+				res = parse_into(sub, rest, sub_prog, overlay);
+				if (res) var.template emplace<Ts>(std::move(sub));
+			}
 		}
 	}(), ...);
 	if (!matched)
@@ -803,8 +832,17 @@ result<> parse_into(T& target, std::span<const std::string_view> args, std::stri
 	return apply_env_and_required(target, {}, seen_flags, overlay);
 }
 
+inline void append_positionals(std::vector<std::string>& out, std::vector<std::string>& positionals) {
+	bool need_sep = false;
+	for (const auto& p : positionals)
+		if (p.starts_with("-")) need_sep = true;
+	if (need_sep) out.push_back("--");
+	for (auto& p : positionals) out.push_back(std::move(p));
+}
+
 template<typename Obj>
-void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::string>& out, std::vector<std::string>& positionals) {
+void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::string>& out, std::vector<std::string>& positionals, std::vector<std::string>& subcmd_out) {
+	Obj defaults{};
 	constexpr auto ctx = std::meta::access_context::unchecked();
 	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^Obj, ctx))) {
 		if constexpr (!ser::detail::is_field_skipped(m)) {
@@ -812,14 +850,15 @@ void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::st
 			if constexpr (ser::detail::is_variant<FT>::value) {
 				std::visit([&](const auto& sub) {
 					using SubT = std::remove_cvref_t<decltype(sub)>;
-					out.push_back(to_kebab(subcommand_name<SubT>()));
-					std::vector<std::string> sub_pos;
-					encode_to_argv(sub, {}, out, sub_pos);
-					for (auto& p : sub_pos) out.push_back(std::move(p));
+					subcmd_out.push_back(to_kebab(subcommand_name<SubT>()));
+					std::vector<std::string> sub_pos, sub_nested;
+					encode_to_argv(sub, {}, subcmd_out, sub_pos, sub_nested);
+					append_positionals(subcmd_out, sub_pos);
+					for (auto& s : sub_nested) subcmd_out.push_back(std::move(s));
 				}, obj.[:m:]);
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				encode_to_argv(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), out, positionals);
+				encode_to_argv(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), out, positionals, subcmd_out);
 			}
 			else if constexpr (field_is_positional(m)) {
 				if constexpr (is_vector<FT>::value) {
@@ -836,6 +875,7 @@ void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::st
 				std::string full = join_flag_name(prefix, ser::detail::field_name(m));
 				if constexpr (std::is_same_v<FT, bool>) {
 					if (obj.[:m:]) out.push_back("--" + full);
+					else if (defaults.[:m:] || field_is_required(m)) out.push_back("--no-" + full);
 				}
 				else if constexpr (ser::detail::is_optional<FT>::value) {
 					if (obj.[:m:]) {
@@ -870,8 +910,19 @@ template<typename T>
 }
 
 template<typename T>
-[[nodiscard]] result<> parse(T& target, std::span<const std::string_view> args, std::string_view program = "app") {
+[[nodiscard]] result<> parse_overlay(T& target, std::span<const std::string_view> args, std::string_view program = "app") {
 	return detail::parse_into(target, args, program, true);
+}
+
+template<typename T>
+[[nodiscard]] result<> parse_overlay(T& target, int argc, const char* const* argv) {
+	auto [prog, args] = detail::argv_to_args(argc, argv);
+	return detail::parse_into(target, args, prog, true);
+}
+
+template<typename T>
+[[nodiscard]] result<> parse(T& target, std::span<const std::string_view> args, std::string_view program = "app") {
+	return parse_overlay(target, args, program);
 }
 
 template<typename T>
@@ -884,8 +935,7 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] result<> parse(T& target, int argc, const char* const* argv) {
-	auto [prog, args] = detail::argv_to_args(argc, argv);
-	return detail::parse_into(target, args, prog, true);
+	return parse_overlay(target, argc, argv);
 }
 
 template<typename T>
@@ -945,13 +995,13 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] std::vector<std::string> to_argv(const T& value) {
-	std::vector<std::string> out, pos;
-	arg::detail::encode_to_argv(value, {}, out, pos);
-	bool need_sep = false;
-	for (const auto& p : pos)
-		if (p.starts_with("-")) need_sep = true;
-	if (need_sep) out.push_back("--");
-	for (auto& p : pos) out.push_back(std::move(p));
+	std::vector<std::string> out, pos, subcmd;
+	arg::detail::encode_to_argv(value, {}, out, pos, subcmd);
+	if (!subcmd.empty()) {
+		for (auto& s : subcmd) out.push_back(std::move(s));
+	}
+	else
+		arg::detail::append_positionals(out, pos);
 	return out;
 }
 

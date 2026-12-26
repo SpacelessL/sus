@@ -69,7 +69,7 @@ template<typename... Ts>
 
 template<typename FormatTag, typename Adaptor, typename... Ts>
 struct write_pipeline {
-	std::tuple<const Ts&...> values;
+	std::tuple<Ts...> values;
 	FormatTag format;
 	Adaptor adaptor;
 
@@ -77,7 +77,7 @@ struct write_pipeline {
 	[[nodiscard]] auto operator | (io::adaptor<Fn> next) && {
 		auto composed = std::move(adaptor) | std::move(next);
 		return write_pipeline<FormatTag, decltype(composed), Ts...>{
-			values, format, std::move(composed)
+			std::move(values), format, std::move(composed)
 		};
 	}
 
@@ -86,7 +86,7 @@ struct write_pipeline {
 	[[nodiscard]] auto operator | (NextTransform next) && {
 		auto composed = std::move(adaptor) | io::make_adaptor(std::move(next));
 		return write_pipeline<FormatTag, decltype(composed), Ts...>{
-			values, format, std::move(composed)
+			std::move(values), format, std::move(composed)
 		};
 	}
 
@@ -159,20 +159,22 @@ struct write_pipeline {
 
 template<typename... Ts>
 struct write_source {
-	std::tuple<const Ts&...> values;
+	std::tuple<Ts...> values;
 
 	template<detail::FormatTag FormatTag>
 	[[nodiscard]] auto operator | (FormatTag fmt) && {
 		auto id = io::identity_adaptor();
 		return write_pipeline<FormatTag, decltype(id), Ts...>{
-			values, fmt, std::move(id)
+			std::move(values), fmt, std::move(id)
 		};
 	}
 };
 
 template<typename... Ts>
-[[nodiscard]] auto write(const Ts&... values) noexcept {
-	return write_source<Ts...>{ std::tie(values...) };
+[[nodiscard]] auto write(Ts&&... values) {
+	return write_source<std::conditional_t<std::is_lvalue_reference_v<Ts>, const std::remove_reference_t<Ts>&, std::remove_cvref_t<Ts>>...>{
+		std::forward_as_tuple(std::forward<Ts>(values)...)
+	};
 }
 
 template<typename Reader, typename FormatTag>

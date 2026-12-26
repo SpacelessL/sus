@@ -12,11 +12,19 @@ public:
 	virtual void set_range(double min, double max) override { min_ = min; max_ = max; value_.store(min, std::memory_order_release); }
 	virtual double min() const override { return min_; }
 	virtual double max() const override { return max_; }
-	virtual void add(double value) override { value_.fetch_add(value, std::memory_order_release); p_->add(value / (max_ - min_) * weight_); }
-	virtual void set(double value) override { add(value - value_.load(std::memory_order_acquire)); }
+	virtual void add(double value) override {
+		value_.fetch_add(value, std::memory_order_release);
+		double span = max_ - min_;
+		if (span != 0.0) p_->add(value / span * weight_);
+	}
+	virtual void set(double value) override {
+		double prev = value_.exchange(value, std::memory_order_acq_rel);
+		double span = max_ - min_;
+		if (span != 0.0) p_->add((value - prev) / span * weight_);
+	}
 	virtual double value() const override { return value_.load(std::memory_order_acquire); }
 	virtual void set_text(std::string text) override { p_->set_text(std::move(text)); }
-	virtual std::string_view text() const override { return p_->text(); }
+	virtual std::string text() const override { return p_->text(); }
 
 private:
 	progress_bar* p_;
@@ -50,8 +58,7 @@ void progress_bar::try_update(double v) {
 
 void progress_bar::on_update(double v, const time_rate_limited_counter<>::result& res) {
 	auto t = std::chrono::duration_cast<std::chrono::duration<double>>(res.cur - res.last);
-	double d = last_value_.load(std::memory_order_acquire);
-	while (!last_value_.compare_exchange_weak(d, value(), std::memory_order_acq_rel, std::memory_order_acquire)) {}
+	double d = last_value_.exchange(v, std::memory_order_acq_rel);
 
 	double last_speed = speed(), cur_speed = (v - d) / t.count(), alpha = last_speed == 0.0 ? 0.0 : std::pow(0.5, t.count());
 	double new_speed;

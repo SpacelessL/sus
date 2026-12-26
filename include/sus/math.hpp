@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <concepts>
 #include <ranges>
 
@@ -11,8 +12,8 @@ public:
 	constexpr accumulator(T init = 0) noexcept : sum_(init), comp_(0) {}
 
 	template<std::ranges::input_range Range>
-	requires std::is_nothrow_convertible_v<std::ranges::range_value_t<Range>, T>
-	constexpr explicit accumulator(Range&& range) noexcept : accumulator() { for (auto&& x : range) add(x); }
+	requires std::is_convertible_v<std::ranges::range_value_t<Range>, T>
+	constexpr explicit accumulator(Range&& range) : accumulator() { for (auto&& x : range) add(static_cast<T>(x)); }
 
 	constexpr accumulator(const accumulator&) noexcept = default;
 	constexpr accumulator(accumulator&&) noexcept = default;
@@ -27,6 +28,11 @@ public:
 private:
 	constexpr void add(T x) noexcept {
 		T tmp = sum_ + x;
+		if (!std::isfinite(tmp)) {
+			sum_ = tmp;
+			comp_ = 0;
+			return;
+		}
 		if (abs(sum_) >= abs(x))
 			comp_ += (sum_ - tmp) + x;
 		else

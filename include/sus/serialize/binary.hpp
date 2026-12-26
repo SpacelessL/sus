@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "../scope_guard.hpp"
 #include "core.hpp"
 #include "schema.hpp"
 
@@ -24,6 +25,7 @@ namespace spaceless::ser {
 struct binary_options {
 	bool embed_schema = false;
 	size_t max_allocation_bytes = 256ull << 20;
+	int max_depth = 128;
 };
 
 namespace detail {
@@ -238,8 +240,8 @@ private:
 template<io::ByteReader R>
 class binary_decoder {
 public:
-	explicit binary_decoder(R& reader, size_t max_alloc = 256ull << 20) noexcept
-		: reader_(reader), max_alloc_(max_alloc) {}
+	explicit binary_decoder(R& reader, size_t max_alloc = 256ull << 20, int max_depth = 128) noexcept
+		: reader_(reader), remaining_alloc_(max_alloc), max_depth_(max_depth) {}
 
 	template<typename... Args>
 	[[nodiscard]] status operator () (Args&... args) {
@@ -354,23 +356,21 @@ public:
 	[[nodiscard]] status read_string(std::string& s) {
 		uint64_t len = 0;
 		if (auto r = read_varint(len); !r) return r;
-		if (len > max_alloc_)
-			return fail(errc::limit_exceeded, "string length exceeds limit");
-		s.resize(static_cast<size_t>(len));
-		return read_raw({ reinterpret_cast<std::byte*>(s.data()), s.size() });
+		if (auto r = consume_alloc(len); !r) return r;
+		return read_chunked(s, static_cast<size_t>(len));
 	}
 
 	[[nodiscard]] status read_bytes(std::vector<std::byte>& v) {
 		uint64_t len = 0;
 		if (auto r = read_varint(len); !r) return r;
-		if (len > max_alloc_)
-			return fail(errc::limit_exceeded, "bytes length exceeds limit");
-		v.resize(static_cast<size_t>(len));
-		return read_raw(v);
+		if (auto r = consume_alloc(len); !r) return r;
+		return read_chunked(v, static_cast<size_t>(len));
 	}
 
 	template<typename T>
 	[[nodiscard]] status read_optional(std::optional<T>& opt) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		bool has = false;
 		if (auto r = read_bool(has); !r) return r;
 		if (!has) {
@@ -385,6 +385,8 @@ public:
 
 	template<typename... Ts>
 	[[nodiscard]] status read_variant(std::variant<Ts...>& var) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		uint64_t idx = 0;
 		if (auto r = read_varint(idx); !r) return r;
 		if (idx >= sizeof...(Ts))
@@ -398,6 +400,8 @@ public:
 
 	template<typename T, size_t N>
 	[[nodiscard]] status read_fixed_array(std::array<T, N>& arr) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		if constexpr (N == 0)
 			return {};
 		else if constexpr (is_bitwise_serializable<T>())
@@ -411,6 +415,8 @@ public:
 
 	template<typename Tuple>
 	[[nodiscard]] status read_tuple(Tuple& t) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		status res;
 		std::apply([&](auto&... elems) {
 			((res = deserialize(*this, elems), res.has_value()) && ...);
@@ -420,12 +426,13 @@ public:
 
 	template<typename Map>
 	[[nodiscard]] status read_map(Map& m) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		uint64_t len = 0;
 		if (auto r = read_varint(len); !r) return r;
 		using K = typename Map::key_type;
 		using V = typename Map::mapped_type;
-		if (len > max_alloc_ / (sizeof(K) + sizeof(V) + 1))
-			return fail(errc::limit_exceeded, "map length exceeds limit");
+		if (auto r = consume_alloc_elements(len, sizeof(K) + sizeof(V) + sizeof(void*) * 2); !r) return r;
 		m.clear();
 		for (uint64_t i = 0; i < len; ++i) {
 			K k{};
@@ -439,11 +446,12 @@ public:
 
 	template<typename Set>
 	[[nodiscard]] status read_set(Set& s) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		uint64_t len = 0;
 		if (auto r = read_varint(len); !r) return r;
 		using K = typename Set::key_type;
-		if (len > max_alloc_ / (sizeof(K) + 1))
-			return fail(errc::limit_exceeded, "set length exceeds limit");
+		if (auto r = consume_alloc_elements(len, sizeof(K) + sizeof(void*) * 2); !r) return r;
 		s.clear();
 		for (uint64_t i = 0; i < len; ++i) {
 			K k{};
@@ -455,14 +463,25 @@ public:
 
 	template<typename Seq>
 	[[nodiscard]] status read_sequence(Seq& seq) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		uint64_t len = 0;
 		if (auto r = read_varint(len); !r) return r;
 		using E = std::ranges::range_value_t<Seq>;
-		if (len > max_alloc_ / (sizeof(E) > 0 ? sizeof(E) : 1))
-			return fail(errc::limit_exceeded, "sequence length exceeds limit");
+		if (auto r = consume_alloc_elements(len, sizeof(E) > 0 ? sizeof(E) : 1); !r) return r;
 		if constexpr (std::ranges::contiguous_range<Seq> && is_bitwise_serializable<E>() && requires(Seq& s, size_t n) { s.resize(n); }) {
-			seq.resize(static_cast<size_t>(len));
-			return read_raw({ reinterpret_cast<std::byte*>(seq.data()), seq.size() * sizeof(E) });
+			seq.clear();
+			size_t total = static_cast<size_t>(len);
+			constexpr size_t kChunkElems = (64ull << 10) / (sizeof(E) > 0 ? sizeof(E) : 1);
+			size_t chunk_elems = kChunkElems > 0 ? kChunkElems : 1;
+			while (seq.size() < total) {
+				size_t prev = seq.size();
+				size_t step = (total - prev) < chunk_elems ? (total - prev) : chunk_elems;
+				seq.resize(prev + step);
+				if (auto r = read_raw({ reinterpret_cast<std::byte*>(seq.data() + prev), step * sizeof(E) }); !r)
+					return r;
+			}
+			return {};
 		}
 		else {
 			seq.clear();
@@ -479,6 +498,8 @@ public:
 
 	template<typename T>
 	[[nodiscard]] status read_struct(T& obj) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
 		if constexpr (is_bitwise_serializable<T>())
 			return read_trivial(obj);
 		else {
@@ -491,11 +512,50 @@ public:
 	}
 
 	[[nodiscard]] uint64_t bytes_read() const noexcept { return read_; }
+	[[nodiscard]] size_t remaining_alloc() const noexcept { return remaining_alloc_; }
+	[[nodiscard]] int remaining_depth() const noexcept { return max_depth_ > depth_ ? max_depth_ - depth_ : 0; }
 	[[nodiscard]] error last_error(errc code) const {
 		return { code, static_cast<size_t>(read_), error_msg_ };
 	}
 
 private:
+	status enter_depth() {
+		if (++depth_ > max_depth_) {
+			--depth_;
+			return fail(errc::limit_exceeded, "maximum binary nesting depth exceeded");
+		}
+		return {};
+	}
+
+	status consume_alloc(uint64_t bytes) {
+		if (bytes > remaining_alloc_)
+			return fail(errc::limit_exceeded, "allocation budget exceeded");
+		remaining_alloc_ -= static_cast<size_t>(bytes);
+		return {};
+	}
+
+	status consume_alloc_elements(uint64_t count, size_t elem_bytes) {
+		if (elem_bytes == 0) elem_bytes = 1;
+		if (count > remaining_alloc_ / elem_bytes)
+			return fail(errc::limit_exceeded, "allocation budget exceeded");
+		remaining_alloc_ -= static_cast<size_t>(count) * elem_bytes;
+		return {};
+	}
+
+	template<typename Container>
+	status read_chunked(Container& out, size_t total) {
+		out.clear();
+		constexpr size_t kChunk = 64ull << 10;
+		while (out.size() < total) {
+			size_t prev = out.size();
+			size_t step = (total - prev) < kChunk ? (total - prev) : kChunk;
+			out.resize(prev + step);
+			if (auto r = read_raw({ reinterpret_cast<std::byte*>(out.data() + prev), step }); !r)
+				return r;
+		}
+		return {};
+	}
+
 	template<size_t I, typename... Ts>
 	status read_variant_alt(std::variant<Ts...>& var) {
 		using Alt = std::variant_alternative_t<I, std::variant<Ts...>>;
@@ -511,7 +571,9 @@ private:
 	}
 
 	R& reader_;
-	size_t max_alloc_;
+	size_t remaining_alloc_;
+	int max_depth_;
+	int depth_ = 0;
 	uint64_t read_ = 0;
 	std::string error_msg_;
 };
@@ -544,7 +606,7 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] result<T> read_binary(io::ByteReader auto& reader, binary_options opt = {}) {
-	binary_decoder dec(reader, opt.max_allocation_bytes);
+	binary_decoder dec(reader, opt.max_allocation_bytes, opt.max_depth);
 	std::array<std::byte, 4> magic{};
 	uint8_t version = 0;
 	uint8_t flags = 0;
@@ -561,6 +623,7 @@ template<typename T>
 		return std::unexpected(dec.last_error(r.error()));
 
 	if ((flags & detail::kBinaryFlagSchema) != 0) {
+		uint64_t actual_schema_offset = dec.bytes_read();
 		schema sc{};
 		if (auto r = deserialize(dec, sc); !r)
 			return std::unexpected(dec.last_error(r.error()));
@@ -572,6 +635,8 @@ template<typename T>
 		if (auto r = dec.read_raw(tail_magic); !r) return std::unexpected(dec.last_error(r.error()));
 		if (tail_magic != detail::kBinaryMagic)
 			return std::unexpected(error{ errc::invalid_format, static_cast<size_t>(dec.bytes_read()), "invalid trailer magic" });
+		if (schema_offset != actual_schema_offset)
+			return std::unexpected(error{ errc::invalid_format, static_cast<size_t>(dec.bytes_read()), "schema offset mismatch" });
 		if (schema_hash != schema_hash_of<T>())
 			return std::unexpected(error{ errc::schema_mismatch, static_cast<size_t>(dec.bytes_read()), "schema hash mismatch" });
 	}
@@ -597,6 +662,8 @@ template<typename T>
 		return std::unexpected(error{ errc::eof, 0, "binary document too small" });
 	if (std::memcmp(data.data(), detail::kBinaryMagic.data(), 4) != 0)
 		return std::unexpected(error{ errc::invalid_format, 0, "invalid binary magic" });
+	if (static_cast<uint8_t>(data[4]) != detail::kBinaryVersion)
+		return std::unexpected(error{ errc::invalid_format, 4, "unsupported binary version" });
 	if ((static_cast<uint8_t>(data[5]) & detail::kBinaryFlagSchema) == 0)
 		return std::unexpected(error{ errc::schema_mismatch, 5, "binary document has no embedded schema" });
 	if (std::memcmp(data.data() + data.size() - 4, detail::kBinaryMagic.data(), 4) != 0)
@@ -605,14 +672,18 @@ template<typename T>
 	uint64_t schema_offset = 0;
 	std::memcpy(&schema_offset, data.data() + data.size() - 20, sizeof(uint64_t));
 	schema_offset = detail::from_little_endian(schema_offset);
-	if (schema_offset >= data.size() - 20)
+	if (schema_offset < 6 || schema_offset >= data.size() - 20)
 		return std::unexpected(error{ errc::invalid_format, data.size() - 20, "invalid schema offset" });
 
 	io::span_reader sr(data.subspan(static_cast<size_t>(schema_offset), data.size() - 20 - static_cast<size_t>(schema_offset)));
-	binary_decoder dec(sr, opt.max_allocation_bytes);
+	binary_decoder dec(sr, opt.max_allocation_bytes, opt.max_depth);
 	schema sc{};
 	if (auto r = deserialize(dec, sc); !r)
 		return std::unexpected(dec.last_error(r.error()));
+	if (sr.remaining() != 0)
+		return std::unexpected(error{ errc::invalid_format, static_cast<size_t>(schema_offset + dec.bytes_read()), "trailing bytes in schema region" });
+	if (sc.root_type_id >= sc.types.size())
+		return std::unexpected(error{ errc::invalid_format, static_cast<size_t>(schema_offset), "invalid schema root type id" });
 	return sc;
 }
 

@@ -278,7 +278,7 @@ public:
 		: reader_(reader), opt_(opt) {}
 
 	[[nodiscard]] status read_bool(bool& v) {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
 		if (!c) return std::unexpected(c.error());
 		if (*c == 't') {
@@ -316,7 +316,7 @@ public:
 
 	template<Enum E>
 	[[nodiscard]] status read_enum(E& v) {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
 		if (!c) return std::unexpected(c.error());
 		if (*c == '"') {
@@ -348,7 +348,7 @@ public:
 	}
 
 	[[nodiscard]] status read_string(std::string& out) {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		if (auto r = expect_char('"'); !r) return r;
 		out.clear();
 		while (true) {
@@ -405,7 +405,7 @@ public:
 
 	template<typename T>
 	[[nodiscard]] status read_optional(std::optional<T>& opt) {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
 		if (!c) return std::unexpected(c.error());
 		if (*c == 'n') {
@@ -421,30 +421,21 @@ public:
 
 	template<typename... Ts>
 	[[nodiscard]] status read_variant(std::variant<Ts...>& var) {
-		if (auto r = enter_depth(); !r) return r;
-		SCOPE_EXIT([&] { --depth_; });
-		skip_ws();
-		if (auto r = expect_char('{'); !r) return r;
 		std::optional<size_t> idx;
 		bool got_value = false;
 		std::optional<std::string> deferred_value;
-		while (true) {
-			skip_ws();
-			if (auto c = peek_char(); c && *c == '}') {
-				(void)next_char();
-				break;
-			}
-			std::string key;
-			if (auto r = read_string(key); !r) return r;
-			skip_ws();
-			if (auto r = expect_char(':'); !r) return r;
+		auto r = read_object_members([&](const std::string& key) -> status {
 			if (key == "index") {
+				if (idx) return fail(errc::invalid_format, "duplicate variant index");
 				size_t i = 0;
-				if (auto r = read_int(i); !r) return r;
+				if (auto r2 = read_int(i); !r2) return r2;
 				if (i >= sizeof...(Ts)) return fail(errc::invalid_format, "variant index out of range");
 				idx = i;
+				return {};
 			}
-			else if (key == "value") {
+			if (key == "value") {
+				if (got_value || deferred_value)
+					return fail(errc::invalid_format, "duplicate variant value");
 				if (idx) {
 					status res;
 					detail::dispatch_index<sizeof...(Ts)>(*idx, [&](auto I) {
@@ -455,24 +446,21 @@ public:
 				}
 				else {
 					std::string raw;
-					if (auto r = capture_value(raw); !r) return r;
+					if (auto r2 = capture_value(raw); !r2) return r2;
 					deferred_value = std::move(raw);
 				}
+				return {};
 			}
-			else {
-				if (auto r = skip_value(); !r) return r;
-			}
-			skip_ws();
-			auto sep = next_char();
-			if (!sep) return std::unexpected(sep.error());
-			if (*sep == '}') break;
-			if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
-		}
+			return skip_value();
+		});
+		if (!r) return r;
 		if (!idx)
 			return fail(errc::missing_field, "incomplete variant object");
 		if (!got_value && deferred_value) {
 			io::span_reader sr(*deferred_value);
-			json_decoder<io::span_reader> sub(sr, opt_);
+			json_options sub_opt = opt_;
+			sub_opt.max_depth = opt_.max_depth > depth_ ? opt_.max_depth - depth_ : 0;
+			json_decoder<io::span_reader> sub(sr, sub_opt);
 			status res;
 			detail::dispatch_index<sizeof...(Ts)>(*idx, [&](auto I) {
 				res = sub.template read_variant_alt<I.value>(var);
@@ -490,16 +478,16 @@ public:
 	[[nodiscard]] status read_fixed_array(std::array<T, N>& arr) {
 		if (auto r = enter_depth(); !r) return r;
 		SCOPE_EXIT([&] { --depth_; });
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		if (auto r = expect_char('['); !r) return r;
 		for (size_t i = 0; i < N; ++i) {
 			if (i > 0) {
-				skip_ws();
+				if (auto r = skip_ws(); !r) return r;
 				if (auto r = expect_char(','); !r) return r;
 			}
 			if (auto r = deserialize(*this, arr[i]); !r) return r;
 		}
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		return expect_char(']');
 	}
 
@@ -507,7 +495,7 @@ public:
 	[[nodiscard]] status read_tuple(Tuple& t) {
 		if (auto r = enter_depth(); !r) return r;
 		SCOPE_EXIT([&] { --depth_; });
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		if (auto r = expect_char('['); !r) return r;
 		status res;
 		bool first = true;
@@ -515,15 +503,15 @@ public:
 			(([&] {
 				if (!res) return;
 				if (!first) {
-					skip_ws();
-					res = expect_char(',');
+					res = skip_ws();
+					if (res) res = expect_char(',');
 				}
 				first = false;
 				if (res) res = deserialize(*this, elems);
 			}()), ...);
 		}, t);
 		if (!res) return res;
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		return expect_char(']');
 	}
 
@@ -534,41 +522,24 @@ public:
 		static_assert(!std::is_same_v<K, std::string_view>, "Cannot deserialize map with non-owning std::string_view key");
 		m.clear();
 		if constexpr (detail::StringLike<K>) {
-			if (auto r = enter_depth(); !r) return r;
-			SCOPE_EXIT([&] { --depth_; });
-			skip_ws();
-			if (auto r = expect_char('{'); !r) return r;
-			skip_ws();
-			if (auto c = peek_char(); c && *c == '}') {
-				(void)next_char();
-				return {};
-			}
-			while (true) {
-				std::string k;
-				if (auto r = read_string(k); !r) return r;
-				skip_ws();
-				if (auto r = expect_char(':'); !r) return r;
+			return read_object_members([&](std::string& key) -> status {
 				V v{};
 				if (auto r = deserialize(*this, v); !r) return r;
-				m.emplace(std::move(k), std::move(v));
-				skip_ws();
-				auto c = next_char();
-				if (!c) return std::unexpected(c.error());
-				if (*c == '}') return {};
-				if (*c != ',') return fail(errc::invalid_format, "expected ',' or '}'");
-			}
+				m.emplace(std::move(key), std::move(v));
+				return {};
+			});
 		}
 		else {
 			return read_array([&] -> status {
-				skip_ws();
+				if (auto r = skip_ws(); !r) return r;
 				if (auto r = expect_char('['); !r) return r;
 				K k{};
 				V v{};
 				if (auto r = deserialize(*this, k); !r) return r;
-				skip_ws();
+				if (auto r = skip_ws(); !r) return r;
 				if (auto r = expect_char(','); !r) return r;
 				if (auto r = deserialize(*this, v); !r) return r;
-				skip_ws();
+				if (auto r = skip_ws(); !r) return r;
 				if (auto r = expect_char(']'); !r) return r;
 				m.emplace(std::move(k), std::move(v));
 				return {};
@@ -603,45 +574,27 @@ public:
 
 	template<typename T>
 	[[nodiscard]] status read_struct(T& obj) {
-		if (auto r = enter_depth(); !r) return r;
-		SCOPE_EXIT([&] { --depth_; });
-		skip_ws();
-		if (auto r = expect_char('{'); !r) return r;
 		constexpr size_t N = field_count<T>();
 		std::array<bool, N> seen{};
-		skip_ws();
-		if (auto c = peek_char(); c && *c == '}') {
-			(void)next_char();
-		}
-		else {
-			while (true) {
-				std::string key;
-				if (auto r = read_string(key); !r) return r;
-				skip_ws();
-				if (auto r = expect_char(':'); !r) return r;
-
-				bool matched = false;
-				status res;
-				for_each_field(obj, [&](auto info, auto& field) {
-					if (!matched && info.name == key) {
-						matched = true;
-						seen[info.index] = true;
-						res = deserialize(*this, field);
-					}
-				});
-				if (!res) return res;
-				if (!matched) {
-					if (!opt_.ignore_unknown_fields)
-						return fail(errc::unknown_field, "unknown field: " + key);
-					if (auto r = skip_value(); !r) return r;
+		auto r = read_object_members([&](const std::string& key) -> status {
+			bool matched = false;
+			status res;
+			for_each_field(obj, [&](auto info, auto& field) {
+				if (!matched && info.name == key) {
+					matched = true;
+					seen[info.index] = true;
+					res = deserialize(*this, field);
 				}
-				skip_ws();
-				auto sep = next_char();
-				if (!sep) return std::unexpected(sep.error());
-				if (*sep == '}') break;
-				if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
+			});
+			if (!res) return res;
+			if (!matched) {
+				if (!opt_.ignore_unknown_fields)
+					return fail(errc::unknown_field, "unknown field: " + key);
+				return skip_value();
 			}
-		}
+			return {};
+		});
+		if (!r) return r;
 		if (!opt_.allow_missing_fields) {
 			status res;
 			for_each_field_type<T>([&](auto info) {
@@ -655,7 +608,7 @@ public:
 	}
 
 	[[nodiscard]] status read_any_envelope(std::optional<std::pair<std::string, std::string>>& out) {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
 		if (!c) return std::unexpected(c.error());
 		if (*c == 'n') {
@@ -663,37 +616,25 @@ public:
 			out.reset();
 			return {};
 		}
-		if (auto r = expect_char('{'); !r) return r;
 		std::string type_name;
 		std::string raw_value;
 		bool got_type = false, got_value = false;
-		skip_ws();
-		if (auto p = peek_char(); p && *p == '}') {
-			(void)next_char();
-			return fail(errc::missing_field, "empty any object");
-		}
-		while (true) {
-			std::string key;
-			if (auto r = read_string(key); !r) return r;
-			skip_ws();
-			if (auto r = expect_char(':'); !r) return r;
+		auto r = read_object_members([&](const std::string& key) -> status {
 			if (key == "$type") {
-				if (auto r = read_string(type_name); !r) return r;
+				if (got_type) return fail(errc::invalid_format, "duplicate $type");
+				if (auto r2 = read_string(type_name); !r2) return r2;
 				got_type = true;
+				return {};
 			}
-			else if (key == "$value") {
-				if (auto r = capture_value(raw_value); !r) return r;
+			if (key == "$value") {
+				if (got_value) return fail(errc::invalid_format, "duplicate $value");
+				if (auto r2 = capture_value(raw_value); !r2) return r2;
 				got_value = true;
+				return {};
 			}
-			else {
-				if (auto r = skip_value(); !r) return r;
-			}
-			skip_ws();
-			auto sep = next_char();
-			if (!sep) return std::unexpected(sep.error());
-			if (*sep == '}') break;
-			if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
-		}
+			return skip_value();
+		});
+		if (!r) return r;
 		if (!got_type || !got_value)
 			return fail(errc::missing_field, "incomplete any object");
 		out.emplace(std::move(type_name), std::move(raw_value));
@@ -701,9 +642,12 @@ public:
 	}
 
 	[[nodiscard]] status ensure_eof() {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
-		if (!c && c.error() == errc::eof) return {};
+		if (!c) {
+			if (c.error() == errc::eof) return {};
+			return std::unexpected(c.error());
+		}
 		return fail(errc::invalid_format, "trailing characters after JSON value");
 	}
 
@@ -735,28 +679,63 @@ private:
 	status read_array(Fn&& on_elem) {
 		if (auto r = enter_depth(); !r) return r;
 		SCOPE_EXIT([&] { --depth_; });
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		if (auto r = expect_char('['); !r) return r;
-		skip_ws();
-		if (auto c = peek_char(); c && *c == ']') {
+		if (auto r = skip_ws(); !r) return r;
+		auto c = peek_char();
+		if (!c) return std::unexpected(c.error());
+		if (*c == ']') {
 			(void)next_char();
 			return {};
 		}
 		while (true) {
 			if (auto r = on_elem(); !r) return r;
-			skip_ws();
-			auto c = next_char();
-			if (!c) return std::unexpected(c.error());
-			if (*c == ']') return {};
-			if (*c != ',') return fail(errc::invalid_format, "expected ',' or ']'");
+			if (auto r = skip_ws(); !r) return r;
+			auto sep = next_char();
+			if (!sep) return std::unexpected(sep.error());
+			if (*sep == ']') return {};
+			if (*sep != ',') return fail(errc::invalid_format, "expected ',' or ']'");
+		}
+	}
+
+	template<typename Fn>
+	status read_object_members(Fn&& on_field) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		if (auto r = skip_ws(); !r) return r;
+		if (auto r = expect_char('{'); !r) return r;
+		if (auto r = skip_ws(); !r) return r;
+		auto c = peek_char();
+		if (!c) return std::unexpected(c.error());
+		if (*c == '}') {
+			(void)next_char();
+			return {};
+		}
+		while (true) {
+			std::string key;
+			if (auto r = read_string(key); !r) return r;
+			if (auto r = skip_ws(); !r) return r;
+			if (auto r = expect_char(':'); !r) return r;
+			if (auto r = on_field(key); !r) return r;
+			if (auto r = skip_ws(); !r) return r;
+			auto sep = next_char();
+			if (!sep) return std::unexpected(sep.error());
+			if (*sep == '}') return {};
+			if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
 		}
 	}
 
 	std::expected<char, errc> peek_char() {
 		if (has_peek_) return peek_;
 		std::byte b{};
-		if (auto r = reader_.read_exact({ &b, 1 }); !r)
-			return std::unexpected(detail::from_io_errc(r.error()));
+		if (auto r = reader_.read_exact({ &b, 1 }); !r) {
+			errc code = detail::from_io_errc(r.error());
+			if (code == errc::eof)
+				error_msg_ = "unexpected end of input";
+			else
+				error_msg_ = "read error";
+			return std::unexpected(code);
+		}
 		peek_ = static_cast<char>(b);
 		has_peek_ = true;
 		return peek_;
@@ -771,14 +750,17 @@ private:
 		return c;
 	}
 
-	void skip_ws() {
+	status skip_ws() {
 		while (true) {
 			auto c = peek_char();
-			if (!c) return;
+			if (!c) {
+				if (c.error() == errc::eof) return {};
+				return std::unexpected(c.error());
+			}
 			if (*c == ' ' || *c == '\t' || *c == '\n' || *c == '\r')
 				(void)next_char();
 			else
-				return;
+				return {};
 		}
 	}
 
@@ -800,19 +782,55 @@ private:
 	}
 
 	status read_number_token(std::string& tok) {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		tok.clear();
-		while (true) {
-			auto c = peek_char();
-			if (!c) break;
-			if ((*c >= '0' && *c <= '9') || *c == '-' || *c == '+' || *c == '.' || *c == 'e' || *c == 'E') {
-				tok.push_back(*c);
-				(void)next_char();
-			}
-			else
-				break;
+		auto take = [&](char ch) {
+			tok.push_back(ch);
+			(void)next_char();
+		};
+		auto c = peek_char();
+		if (!c) return std::unexpected(c.error());
+		if (*c == '-') {
+			take(*c);
+			c = peek_char();
+			if (!c) return std::unexpected(c.error());
 		}
-		if (tok.empty()) return fail(errc::type_mismatch, "expected number");
+		if (*c == '0') {
+			take(*c);
+			if (auto nxt = peek_char(); nxt && *nxt >= '0' && *nxt <= '9')
+				return fail(errc::invalid_format, "leading zero in JSON number");
+		}
+		else if (*c >= '1' && *c <= '9') {
+			while (auto d = peek_char()) {
+				if (*d >= '0' && *d <= '9') take(*d);
+				else break;
+			}
+		}
+		else
+			return fail(errc::type_mismatch, "expected number");
+
+		if (auto dot = peek_char(); dot && *dot == '.') {
+			take(*dot);
+			size_t frac_digits = 0;
+			while (auto d = peek_char()) {
+				if (*d >= '0' && *d <= '9') { take(*d); ++frac_digits; }
+				else break;
+			}
+			if (frac_digits == 0)
+				return fail(errc::invalid_format, "expected digit after decimal point");
+		}
+		if (auto exp = peek_char(); exp && (*exp == 'e' || *exp == 'E')) {
+			take(*exp);
+			if (auto sgn = peek_char(); sgn && (*sgn == '+' || *sgn == '-'))
+				take(*sgn);
+			size_t exp_digits = 0;
+			while (auto d = peek_char()) {
+				if (*d >= '0' && *d <= '9') { take(*d); ++exp_digits; }
+				else break;
+			}
+			if (exp_digits == 0)
+				return fail(errc::invalid_format, "expected digit in exponent");
+		}
 		return {};
 	}
 
@@ -851,7 +869,7 @@ private:
 	}
 
 	status capture_value(std::string& out) {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
 		if (!c) return std::unexpected(c.error());
 		out.clear();
@@ -873,7 +891,7 @@ private:
 			}
 		}
 		if (*c == '{' || *c == '[') {
-			int depth = 0;
+			int local_depth = 0;
 			bool in_str = false;
 			while (true) {
 				auto nc = next_char();
@@ -891,18 +909,21 @@ private:
 				else {
 					if (*nc == '"') in_str = true;
 					else if (*nc == '{' || *nc == '[') {
-						if (++depth > opt_.max_depth)
+						if (depth_ + ++local_depth > opt_.max_depth)
 							return fail(errc::limit_exceeded, "maximum JSON nesting depth exceeded");
 					}
 					else if (*nc == '}' || *nc == ']') {
-						if (--depth == 0) return {};
+						if (--local_depth == 0) return {};
 					}
 				}
 			}
 		}
 		while (true) {
 			auto p = peek_char();
-			if (!p) break;
+			if (!p) {
+				if (p.error() == errc::eof) break;
+				return std::unexpected(p.error());
+			}
 			if (*p == ',' || *p == '}' || *p == ']' || *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
 				break;
 			out.push_back(*p);
@@ -913,7 +934,7 @@ private:
 	}
 
 	status skip_value() {
-		skip_ws();
+		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
 		if (!c) return std::unexpected(c.error());
 		switch (*c) {
@@ -921,25 +942,8 @@ private:
 			std::string dummy;
 			return read_string(dummy);
 		}
-		case '{': {
-			if (auto r = enter_depth(); !r) return r;
-			SCOPE_EXIT([&] { --depth_; });
-			(void)next_char();
-			skip_ws();
-			if (auto p = peek_char(); p && *p == '}') { (void)next_char(); return {}; }
-			while (true) {
-				std::string k;
-				if (auto r = read_string(k); !r) return r;
-				skip_ws();
-				if (auto r = expect_char(':'); !r) return r;
-				if (auto r = skip_value(); !r) return r;
-				skip_ws();
-				auto sep = next_char();
-				if (!sep) return std::unexpected(sep.error());
-				if (*sep == '}') return {};
-				if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
-			}
-		}
+		case '{':
+			return read_object_members([&](const std::string&) { return skip_value(); });
 		case '[':
 			return read_array([&] { return skip_value(); });
 		case 't': return expect_literal("true");

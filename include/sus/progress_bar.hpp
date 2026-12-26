@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include "logging.hpp"
 #include "stop_watch.hpp"
 
@@ -33,8 +35,14 @@ public:
 
 	[[nodiscard]] stop_watch<>::duration elapsed() const noexcept { return timer_.elapsed(); }
 
-	virtual void set_text(std::string text) { name_ = std::move(text); }
-	[[nodiscard]] virtual std::string_view text() const { return name_; }
+	virtual void set_text(std::string text) {
+		std::lock_guard guard(name_mutex_);
+		name_ = std::move(text);
+	}
+	[[nodiscard]] virtual std::string text() const {
+		std::lock_guard guard(name_mutex_);
+		return name_;
+	}
 
 	[[nodiscard]] progress_ptr sub(double weight);
 
@@ -47,6 +55,7 @@ private:
 	double min_ = 0, max_ = 1;
 	std::atomic<double> value_ = 0;
 	stop_watch<> timer_;
+	mutable std::mutex name_mutex_;
 	std::string name_;
 
 	std::atomic<double> last_value_ = 0, speed_ = 0;

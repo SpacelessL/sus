@@ -170,15 +170,24 @@ public:
 	}
 
 	[[nodiscard]] status write_string(std::string_view sv) {
+		static constexpr char kHex[] = "0123456789abcdef";
 		if (auto r = write_char('"'); !r) return r;
 		for (char ch : sv) {
+			unsigned char uc = static_cast<unsigned char>(ch);
 			switch (ch) {
 			case '"':  if (auto r = write_raw("\\\""); !r) return r; break;
 			case '\\': if (auto r = write_raw("\\\\"); !r) return r; break;
 			case '\n': if (auto r = write_raw("\\n"); !r) return r; break;
 			case '\r': if (auto r = write_raw("\\r"); !r) return r; break;
 			case '\t': if (auto r = write_raw("\\t"); !r) return r; break;
-			default:   if (auto r = write_char(ch); !r) return r; break;
+			default:
+				if (uc < 0x20 || uc == 0x7F) {
+					char esc[4] = { '\\', 'x', kHex[uc >> 4], kHex[uc & 0x0F] };
+					if (auto r = write_raw({ esc, 4 }); !r) return r;
+				}
+				else
+					if (auto r = write_char(ch); !r) return r;
+				break;
 			}
 		}
 		return write_char('"');
@@ -321,24 +330,26 @@ template<typename T>
 
 template<typename T>
 struct text_wrapper {
-	const T& value;
+	T value;
 	text_options opt{};
 };
 
 template<typename T>
 struct json_wrapper {
-	const T& value;
+	T value;
 	json_options opt{};
 };
 
 template<typename T>
-[[nodiscard]] auto as_text(const T& value, text_options opt = {}) noexcept {
-	return text_wrapper<T>{ value, opt };
+[[nodiscard]] auto as_text(T&& value, text_options opt = {}) {
+	using Stored = std::conditional_t<std::is_lvalue_reference_v<T>, const std::remove_reference_t<T>&, std::remove_cvref_t<T>>;
+	return text_wrapper<Stored>{ std::forward<T>(value), opt };
 }
 
 template<typename T>
-[[nodiscard]] auto as_json(const T& value, json_options opt = {}) noexcept {
-	return json_wrapper<T>{ value, opt };
+[[nodiscard]] auto as_json(T&& value, json_options opt = {}) {
+	using Stored = std::conditional_t<std::is_lvalue_reference_v<T>, const std::remove_reference_t<T>&, std::remove_cvref_t<T>>;
+	return json_wrapper<Stored>{ std::forward<T>(value), opt };
 }
 
 }
@@ -352,7 +363,8 @@ struct std::formatter<spaceless::ser::text_wrapper<T>> : spaceless::ser::detail:
 		if (pretty) opt.pretty = true;
 		spaceless::ser::detail::out_iter_writer writer(ctx.out());
 		spaceless::ser::text_encoder enc(writer, opt);
-		(void)spaceless::ser::serialize(enc, w.value);
+		if (auto r = spaceless::ser::serialize(enc, w.value); !r)
+			throw std::format_error("ser::as_text serialization failed");
 		return std::move(writer).out();
 	}
 };
@@ -365,7 +377,8 @@ struct std::formatter<spaceless::ser::json_wrapper<T>> : spaceless::ser::detail:
 		if (pretty) opt.pretty = true;
 		spaceless::ser::detail::out_iter_writer writer(ctx.out());
 		spaceless::ser::json_encoder enc(writer, opt);
-		(void)spaceless::ser::serialize(enc, w.value);
+		if (auto r = spaceless::ser::serialize(enc, w.value); !r)
+			throw std::format_error("ser::as_json serialization failed");
 		return std::move(writer).out();
 	}
 };
@@ -379,7 +392,8 @@ struct std::formatter<T, CharT> : spaceless::ser::detail::pretty_formatter_base 
 		opt.pretty = pretty;
 		spaceless::ser::detail::out_iter_writer writer(ctx.out());
 		spaceless::ser::text_encoder enc(writer, opt);
-		(void)spaceless::ser::serialize(enc, value);
+		if (auto r = spaceless::ser::serialize(enc, value); !r)
+			throw std::format_error("formattable serialization failed");
 		return std::move(writer).out();
 	}
 };

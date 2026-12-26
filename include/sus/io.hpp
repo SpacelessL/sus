@@ -540,12 +540,12 @@ template<typename A, typename B>
 }
 
 template<typename Fn, ByteWriter W>
-[[nodiscard]] constexpr auto operator | (adaptor<Fn> a, W&& writer) {
+[[nodiscard]] constexpr decltype(auto) operator | (adaptor<Fn> a, W&& writer) {
 	return std::move(a.fn)(std::forward<W>(writer));
 }
 
 template<ByteReader R, typename Fn>
-[[nodiscard]] constexpr auto operator | (R&& reader, adaptor<Fn> a) {
+[[nodiscard]] constexpr decltype(auto) operator | (R&& reader, adaptor<Fn> a) {
 	return std::move(a.fn)(std::forward<R>(reader));
 }
 
@@ -839,8 +839,13 @@ public:
 	any_writer(any_writer&&) noexcept = default;
 	any_writer& operator = (any_writer&&) noexcept = default;
 
+	template<std::same_as<writer_ref> Ref>
+	any_writer(Ref ref) {
+		storage_.emplace(ref, *detail::get_writer_vtable<writer_ref>());
+	}
+
 	template<typename W, typename U = std::decay_t<W>>
-	requires (!std::same_as<U, any_writer> && ByteWriter<U> && std::move_constructible<U>)
+	requires (!std::is_lvalue_reference_v<W> && !std::same_as<U, any_writer> && !std::same_as<U, writer_ref> && ByteWriter<U> && std::move_constructible<U>)
 	any_writer(W&& writer) {
 		storage_.emplace(std::forward<W>(writer), *detail::get_writer_vtable<U>());
 	}
@@ -884,8 +889,13 @@ public:
 	any_reader(any_reader&&) noexcept = default;
 	any_reader& operator = (any_reader&&) noexcept = default;
 
+	template<std::same_as<reader_ref> Ref>
+	any_reader(Ref ref) {
+		storage_.emplace(ref, *detail::get_reader_vtable<reader_ref>());
+	}
+
 	template<typename R, typename U = std::decay_t<R>>
-	requires (!std::same_as<U, any_reader> && ByteReader<U> && std::move_constructible<U>)
+	requires (!std::is_lvalue_reference_v<R> && !std::same_as<U, any_reader> && !std::same_as<U, reader_ref> && ByteReader<U> && std::move_constructible<U>)
 	any_reader(R&& reader) {
 		storage_.emplace(std::forward<R>(reader), *detail::get_reader_vtable<U>());
 	}

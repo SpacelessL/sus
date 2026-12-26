@@ -79,7 +79,7 @@ struct any_factory {
 	uint64_t type_hash = 0;
 	size_t sbo_size = 0;
 	const any_vtable* vtable = nullptr;
-	ser::status (*decode_binary)(void* storage, size_t sbo_size, io::reader_ref& r) = nullptr;
+	ser::status (*decode_binary)(void* storage, size_t sbo_size, io::reader_ref& r, size_t max_alloc, int max_depth) = nullptr;
 	ser::status (*decode_json)(void* storage, size_t sbo_size, io::reader_ref& r, ser::json_options opt) = nullptr;
 };
 
@@ -204,8 +204,8 @@ struct any_registrar {
 				.type_hash = any_type_hash<T>(),
 				.sbo_size = SboSize,
 				.vtable = get_any_vtable<T, SboSize>(),
-				.decode_binary = [](void* storage, size_t, io::reader_ref& r) -> ser::status {
-					ser::binary_decoder dec(r);
+				.decode_binary = [](void* storage, size_t, io::reader_ref& r, size_t max_alloc, int max_depth) -> ser::status {
+					ser::binary_decoder dec(r, max_alloc, max_depth);
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
 					any_construct<T, SboSize>(storage, std::move(val));
@@ -425,7 +425,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 				return std::unexpected(errc::unknown_type);
 		io::span_reader sr(payload);
 		io::reader_ref ref(sr);
-		if (auto r = f->decode_binary(a.raw_storage(), SboSize, ref); !r) return r;
+		if (auto r = f->decode_binary(a.raw_storage(), SboSize, ref, dec.remaining_alloc(), dec.remaining_depth()); !r) return r;
 		if (sr.remaining() != 0) {
 			f->vtable->destroy(a.raw_storage());
 			return std::unexpected(errc::invalid_format);

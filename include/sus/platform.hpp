@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace spaceless::platform {
 
@@ -18,8 +19,47 @@ using native_handle_t = int;
 inline constexpr native_handle_t invalid_handle = -1;
 #endif
 
+[[nodiscard]] bool handle_valid(native_handle_t handle) noexcept;
+void close_handle(native_handle_t handle) noexcept;
+
+class unique_handle {
+public:
+	unique_handle() noexcept = default;
+	explicit unique_handle(native_handle_t handle) noexcept : handle_(handle) {}
+	~unique_handle() { reset(); }
+
+	unique_handle(const unique_handle&) = delete;
+	unique_handle& operator = (const unique_handle&) = delete;
+
+	unique_handle(unique_handle&& rhs) noexcept : handle_(std::exchange(rhs.handle_, invalid_handle)) {}
+	unique_handle& operator = (unique_handle&& rhs) noexcept {
+		if (this != &rhs) {
+			reset();
+			handle_ = std::exchange(rhs.handle_, invalid_handle);
+		}
+		return *this;
+	}
+
+	void reset(native_handle_t handle = invalid_handle) noexcept {
+		if (handle_valid(handle_))
+			close_handle(handle_);
+		handle_ = handle;
+	}
+
+	[[nodiscard]] native_handle_t release() noexcept {
+		return std::exchange(handle_, invalid_handle);
+	}
+
+	[[nodiscard]] native_handle_t get() const noexcept { return handle_; }
+	[[nodiscard]] bool valid() const noexcept { return handle_valid(handle_); }
+	[[nodiscard]] explicit operator bool () const noexcept { return valid(); }
+
+private:
+	native_handle_t handle_ = invalid_handle;
+};
+
 struct temp_file {
-	native_handle_t handle = invalid_handle;
+	unique_handle handle;
 	std::filesystem::path path;
 };
 
@@ -33,11 +73,9 @@ struct crash_context {
 
 using crash_callback_t = void(*)(const crash_context&) noexcept;
 
-[[nodiscard]] bool handle_valid(native_handle_t handle) noexcept;
 [[nodiscard]] native_handle_t open_file_write(const std::filesystem::path& path) noexcept;
 [[nodiscard]] native_handle_t open_file_read(const std::filesystem::path& path) noexcept;
 [[nodiscard]] temp_file create_temp_file(std::string_view prefix = "sus_", std::string_view suffix = "");
-void close_handle(native_handle_t handle) noexcept;
 
 [[nodiscard]] bool write_all(native_handle_t handle, const char* data, size_t size) noexcept;
 [[nodiscard]] intptr_t read_some(native_handle_t handle, char* dst, size_t size) noexcept;

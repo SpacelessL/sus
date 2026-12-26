@@ -452,7 +452,7 @@ struct log_pipeline {
 
 [[nodiscard]] inline auto log_sink() {
 	auto default_filter = [](const log_record&) noexcept { return true; };
-	auto default_formatter = [](const log_record& r, std::string& out) { std::format_to(std::back_inserter(out), "{:f}\n", r); };
+	auto default_formatter = log_format_single_line().fmt;
 	auto id = io::identity_adaptor();
 	return log_pipeline<decltype(default_filter), decltype(default_formatter), decltype(id)>{
 		std::move(default_filter), std::move(default_formatter), std::move(id)

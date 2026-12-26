@@ -36,7 +36,7 @@ temp_file create_temp_file(std::string_view prefix, std::string_view suffix) {
 		: ::mkstemps(full.data(), static_cast<int>(suffix.size()));
 	if (fd < 0) return {};
 	(void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-	return { fd, std::filesystem::path(std::move(full)) };
+	return { unique_handle(fd), std::filesystem::path(std::move(full)) };
 }
 
 void close_handle(native_handle_t handle) noexcept {

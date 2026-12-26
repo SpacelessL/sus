@@ -215,23 +215,28 @@ class file_writer {
 public:
 	file_writer() noexcept = default;
 	explicit file_writer(const std::filesystem::path& path);
-	~file_writer();
+	~file_writer() = default;
 
 	file_writer(const file_writer&) = delete;
 	file_writer& operator = (const file_writer&) = delete;
-	file_writer(file_writer&& rhs) noexcept;
-	file_writer& operator = (file_writer&& rhs) noexcept;
+	file_writer(file_writer&& rhs) noexcept = default;
+	file_writer& operator = (file_writer&& rhs) noexcept = default;
 
 	[[nodiscard]] static file_writer adopt(native_handle_t handle) noexcept {
 		file_writer w;
-		w.handle_ = handle;
+		w.handle_.reset(handle);
+		return w;
+	}
+	[[nodiscard]] static file_writer adopt(platform::unique_handle handle) noexcept {
+		file_writer w;
+		w.handle_ = std::move(handle);
 		return w;
 	}
 
 	bool open(const std::filesystem::path& path) noexcept;
-	void close() noexcept;
-	[[nodiscard]] bool valid() const noexcept;
-	[[nodiscard]] native_handle_t native_handle() const noexcept { return handle_; }
+	void close() noexcept { handle_.reset(); }
+	[[nodiscard]] bool valid() const noexcept { return handle_.valid(); }
+	[[nodiscard]] native_handle_t native_handle() const noexcept { return handle_.get(); }
 	[[nodiscard]] uint64_t bytes_written() const noexcept { return bytes_written_; }
 
 	status write(std::span<const std::byte> bytes) noexcept;
@@ -240,7 +245,7 @@ public:
 	status finish() noexcept { return flush(); }
 
 private:
-	native_handle_t handle_ = invalid_handle;
+	platform::unique_handle handle_;
 	uint64_t bytes_written_ = 0;
 };
 
@@ -248,30 +253,35 @@ class file_reader {
 public:
 	file_reader() noexcept = default;
 	explicit file_reader(const std::filesystem::path& path);
-	~file_reader();
+	~file_reader() = default;
 
 	file_reader(const file_reader&) = delete;
 	file_reader& operator = (const file_reader&) = delete;
-	file_reader(file_reader&& rhs) noexcept;
-	file_reader& operator = (file_reader&& rhs) noexcept;
+	file_reader(file_reader&& rhs) noexcept = default;
+	file_reader& operator = (file_reader&& rhs) noexcept = default;
 
 	[[nodiscard]] static file_reader adopt(native_handle_t handle) noexcept {
 		file_reader r;
-		r.handle_ = handle;
+		r.handle_.reset(handle);
+		return r;
+	}
+	[[nodiscard]] static file_reader adopt(platform::unique_handle handle) noexcept {
+		file_reader r;
+		r.handle_ = std::move(handle);
 		return r;
 	}
 
 	bool open(const std::filesystem::path& path) noexcept;
-	void close() noexcept;
-	[[nodiscard]] bool valid() const noexcept;
-	[[nodiscard]] native_handle_t native_handle() const noexcept { return handle_; }
+	void close() noexcept { handle_.reset(); }
+	[[nodiscard]] bool valid() const noexcept { return handle_.valid(); }
+	[[nodiscard]] native_handle_t native_handle() const noexcept { return handle_.get(); }
 	[[nodiscard]] uint64_t bytes_read() const noexcept { return bytes_read_; }
 
 	result<size_t> read_some(std::span<std::byte> buf) noexcept;
 	status read_exact(std::span<std::byte> buf) noexcept;
 
 private:
-	native_handle_t handle_ = invalid_handle;
+	platform::unique_handle handle_;
 	uint64_t bytes_read_ = 0;
 };
 
@@ -561,32 +571,34 @@ template<ByteReader R, typename Fn>
 	});
 }
 
-template<ByteReader R>
-[[nodiscard]] result<std::vector<std::byte>> read_all(R& r, size_t chunk_size = 64ull << 10) {
-	std::vector<std::byte> out;
-	if (chunk_size == 0) chunk_size = 4096;
-	while (true) {
-		size_t old_size = out.size();
-		out.resize(old_size + chunk_size);
-		auto got = r.read_some({ out.data() + old_size, chunk_size });
-		if (!got) return std::unexpected(got.error());
-		out.resize(old_size + *got);
-		if (*got == 0) return out;
-	}
-}
+namespace detail {
 
-template<ByteReader R>
-[[nodiscard]] result<std::string> read_all_string(R& r, size_t chunk_size = 64ull << 10) {
-	std::string out;
+template<typename Container, ByteReader R>
+result<Container> read_all_into(R& r, size_t chunk_size) {
+	Container out;
 	if (chunk_size == 0) chunk_size = 4096;
 	while (true) {
 		size_t old_size = out.size();
+		if (chunk_size > out.max_size() - old_size)
+			return std::unexpected(errc::buffer_too_small);
 		out.resize(old_size + chunk_size);
 		auto got = r.read_some({ reinterpret_cast<std::byte*>(out.data() + old_size), chunk_size });
 		if (!got) return std::unexpected(got.error());
 		out.resize(old_size + *got);
 		if (*got == 0) return out;
 	}
+}
+
+}
+
+template<ByteReader R>
+[[nodiscard]] result<std::vector<std::byte>> read_all(R& r, size_t chunk_size = 64ull << 10) {
+	return detail::read_all_into<std::vector<std::byte>>(r, chunk_size);
+}
+
+template<ByteReader R>
+[[nodiscard]] result<std::string> read_all_string(R& r, size_t chunk_size = 64ull << 10) {
+	return detail::read_all_into<std::string>(r, chunk_size);
 }
 
 template<ByteReader R>

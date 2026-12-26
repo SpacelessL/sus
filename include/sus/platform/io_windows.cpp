@@ -41,7 +41,7 @@ temp_file create_temp_file(std::string_view prefix, std::string_view suffix) {
 		auto path = dir / std::format("{}{:08x}{:08x}{}", prefix, pid, static_cast<uint32_t>(r), suffix);
 		HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
 		if (h != INVALID_HANDLE_VALUE)
-			return { h, std::move(path) };
+			return { unique_handle(h), std::move(path) };
 		if (::GetLastError() != ERROR_FILE_EXISTS)
 			return {};
 	}

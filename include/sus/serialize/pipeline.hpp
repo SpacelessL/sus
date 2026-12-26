@@ -48,6 +48,34 @@ concept ReadFormatTag = std::is_same_v<T, binary_tag>
 	|| std::is_same_v<T, json_tag>
 	|| std::is_same_v<T, any_format>;
 
+template<io::ByteWriter W, typename T, FormatTag Fmt>
+[[nodiscard]] result<> write_document(W& writer, const T& value, const Fmt& fmt) {
+	if constexpr (std::is_same_v<Fmt, any_format>)
+		return std::visit([&](const auto& f) { return write_document(writer, value, f); }, fmt);
+	else if constexpr (std::is_same_v<Fmt, binary_tag>)
+		return write_binary(writer, value, fmt.opt);
+	else if constexpr (std::is_same_v<Fmt, json_tag>)
+		return write_json(writer, value, fmt.opt);
+	else {
+		text_encoder enc(writer, fmt.opt);
+		if (auto s = serialize(enc, value); !s)
+			return std::unexpected(error{ s.error(), 0, "text write failed" });
+		return {};
+	}
+}
+
+template<typename T, io::ByteReader R, FormatTag Fmt>
+[[nodiscard]] result<T> read_document(R& reader, const Fmt& fmt) {
+	if constexpr (std::is_same_v<Fmt, any_format>)
+		return std::visit([&](const auto& f) { return read_document<T>(reader, f); }, fmt);
+	else if constexpr (std::is_same_v<Fmt, binary_tag>)
+		return read_binary<T>(reader, fmt.opt);
+	else if constexpr (std::is_same_v<Fmt, json_tag>)
+		return read_json<T>(reader, fmt.opt);
+	else
+		return std::unexpected(error{ errc::invalid_format, 0, "text format is write-only" });
+}
+
 }
 
 struct to_file_tag {
@@ -93,36 +121,11 @@ struct write_pipeline {
 	template<io::ByteWriter W>
 	[[nodiscard]] result<> run(W&& sink) && {
 		auto&& writer = std::move(adaptor)(std::forward<W>(sink));
-		auto write_with = [&](const auto& fmt) -> result<> {
-			using F = std::remove_cvref_t<decltype(fmt)>;
-			if constexpr (std::is_same_v<F, binary_tag>) {
-				if constexpr (sizeof...(Ts) == 1)
-					return write_binary(writer, std::get<0>(values), fmt.opt);
-				else
-					return write_binary(writer, values, fmt.opt);
-			}
-			else if constexpr (std::is_same_v<F, json_tag>) {
-				if constexpr (sizeof...(Ts) == 1)
-					return write_json(writer, std::get<0>(values), fmt.opt);
-				else
-					return write_json(writer, values, fmt.opt);
-			}
-			else if constexpr (std::is_same_v<F, text_tag>) {
-				text_encoder enc(writer, fmt.opt);
-				status s;
-				if constexpr (sizeof...(Ts) == 1)
-					s = serialize(enc, std::get<0>(values));
-				else
-					s = serialize(enc, values);
-				if (!s) return std::unexpected(error{ s.error(), 0, "text write failed" });
-				return {};
-			}
-		};
 		result<> res;
-		if constexpr (std::is_same_v<FormatTag, any_format>)
-			res = std::visit(write_with, format);
+		if constexpr (sizeof...(Ts) == 1)
+			res = detail::write_document(writer, std::get<0>(values), format);
 		else
-			res = write_with(format);
+			res = detail::write_document(writer, values, format);
 		if (!res) return res;
 		if (auto r = writer.finish(); !r)
 			return std::unexpected(error{ detail::from_io_errc(r.error()), 0, "stream finish failed" });
@@ -185,19 +188,7 @@ struct read_format_pipeline {
 	template<typename... Ts>
 	[[nodiscard]] auto operator | (read_tag<Ts...>) && {
 		using Out = std::conditional_t<sizeof...(Ts) == 1, std::tuple_element_t<0, std::tuple<Ts...>>, std::tuple<Ts...>>;
-		auto read_with = [&](const auto& fmt) -> result<Out> {
-			using F = std::remove_cvref_t<decltype(fmt)>;
-			if constexpr (std::is_same_v<F, binary_tag>)
-				return read_binary<Out>(reader, fmt.opt);
-			else if constexpr (std::is_same_v<F, json_tag>)
-				return read_json<Out>(reader, fmt.opt);
-			else
-				return std::unexpected(error{ errc::invalid_format, 0, "text format is write-only" });
-		};
-		if constexpr (std::is_same_v<FormatTag, any_format>)
-			return std::visit(read_with, format);
-		else
-			return read_with(format);
+		return detail::read_document<Out>(reader, format);
 	}
 };
 
@@ -237,19 +228,7 @@ public:
 	[[nodiscard]] result<> write(const T& value) {
 		if (!writer_.has_value())
 			return std::unexpected(error{ errc::io_error, 0, "empty any_serializer" });
-		return std::visit([&](const auto& fmt) -> result<> {
-			using F = std::remove_cvref_t<decltype(fmt)>;
-			if constexpr (std::is_same_v<F, binary_tag>)
-				return write_binary(writer_, value, fmt.opt);
-			else if constexpr (std::is_same_v<F, json_tag>)
-				return write_json(writer_, value, fmt.opt);
-			else {
-				text_encoder enc(writer_, fmt.opt);
-				if (auto s = serialize(enc, value); !s)
-					return std::unexpected(error{ s.error(), 0, "text write failed" });
-				return {};
-			}
-		}, format_);
+		return detail::write_document(writer_, value, format_);
 	}
 
 	[[nodiscard]] result<> flush() {
@@ -283,15 +262,7 @@ public:
 	[[nodiscard]] result<T> read() {
 		if (!reader_.has_value())
 			return std::unexpected(error{ errc::io_error, 0, "empty any_deserializer" });
-		return std::visit([&](const auto& fmt) -> result<T> {
-			using F = std::remove_cvref_t<decltype(fmt)>;
-			if constexpr (std::is_same_v<F, binary_tag>)
-				return read_binary<T>(reader_, fmt.opt);
-			else if constexpr (std::is_same_v<F, json_tag>)
-				return read_json<T>(reader_, fmt.opt);
-			else
-				return std::unexpected(error{ errc::invalid_format, 0, "text format is write-only" });
-		}, format_);
+		return detail::read_document<T>(reader_, format_);
 	}
 
 private:

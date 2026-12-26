@@ -1,121 +1,563 @@
-#include <iostream>
-#include <complex>
-
 #include "sus.hpp"
+#include "sus/internal/mpsc_queue.hpp"
+
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <limits>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+std::string sus_test_format_from_log_tu(const std::vector<int>& v);
+
+#define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #cond); std::abort(); } } while (false)
 
 using namespace spaceless;
 
 namespace {
 
-static void multi_thread(auto&& func) {
-	std::vector<std::jthread> threads;
-	for (int i = 0; i < 8; i++)
-		threads.emplace_back([&] { func(); });
-	for (auto&& t : threads)
-		t.join();
-}
+enum class [[=bit_flags]] Perm : uint8_t { none = 0, read = 1, write = 2, exec = 4 };
+using PermAlias = Perm;
+enum class [[=bit_flags]] NoZeroFlags : uint8_t { a = 1, b = 2 };
+enum SmallUnscoped { sm_zero = 0, sm_one = 1 };
+enum class BoolEnum : bool { off = false, on = true };
 
-static void use_logging() {
-	multi_thread([] {
-		for (int i = 0; i < 1000000; i++)
-			LOG(debug, every(100000)) << i;
-	});
-	multi_thread([] {
-		for (int i = 0; i < 50; i++) {
-			LOG(info, interval(0.3)) << i;
-			std::this_thread::sleep_for(std::chrono::milliseconds(30));
-		}
-	});
-	multi_thread([] {
-		for (int i = 0; i < 10; i++) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(30));
-			LOG(warning, first(10)) << i;
-		}
-	});
-	multi_thread([] {
-		for (int i = 0; i < 1000000; i++)
-			LOG(error, every(100), first(10)) << i;
-	});
-	multi_thread([] {
-		for (int i = 0; i < 100; i++) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			LOG(critical, interval(0.3), every(3), first(5)) << i;
-		}
-	});
-}
+struct Base {
+	int base_id = 0;
+	std::string tag;
+	bool operator == (const Base&) const = default;
+};
 
-static void use_assert() {
-	int x = -1, y = 2;
-	try {
-		ASSERT(x > y);
-	} catch (const assert_error&) {}
-	try {
-		ASSERT(x > y, "x should be bigger than y");
-	} catch (const assert_error&) {}
-	try {
-		ASSERT(x > y, "x should be bigger than y! What are they?", x, y, x > y);
-	} catch (const assert_error&) {}
-	try {
-		UNREACHABLE("WTF");
-	} catch (const assert_error&) {}
-	try {
-		UNIMPLEMENTED("Hello", x);
-	} catch (const assert_error&) {}
-	auto time_consuming = [] { LOG(error)("I should never be called!"); return 1; };
-	ASSERT(x < y, "My bad, x should be smaller than y", x, y, time_consuming());
-}
+struct [[=ser::formattable]] Derived : Base {
+	double score = 0.0;
+	bool operator == (const Derived&) const = default;
+};
 
-static void use_progress_bar() {
-	{
-		auto ptr = logging_progress_bar::create("test", 3);
-		int r = 1000000;
-		ptr->set_range(r);
-		for (int i = 0; i < r; i++) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			ptr->add(1);
-		}
-		LOG(info)("done!");
+struct Packed {
+	uint32_t a = 0;
+	uint32_t b = 0;
+	bool operator == (const Packed&) const = default;
+};
+
+struct RefStruct {
+	uint64_t& ref;
+};
+
+struct BitfieldStruct {
+	uint32_t a : 4;
+	uint32_t b : 28;
+};
+
+struct RichItem {
+	int id = 0;
+	std::string name;
+	std::vector<std::byte> bytes;
+	std::set<int> tags;
+	std::map<int, std::string> labels;
+	std::variant<int, std::string> payload{ 0 };
+	std::optional<Packed> opt;
+	bool operator == (const RichItem&) const = default;
+};
+
+struct MoveOnlyWire {
+	int x = 0;
+	MoveOnlyWire() = default;
+	explicit MoveOnlyWire(int v) : x(v) {}
+	MoveOnlyWire(const MoveOnlyWire&) = delete;
+	MoveOnlyWire(MoveOnlyWire&&) noexcept = default;
+	MoveOnlyWire& operator = (MoveOnlyWire&&) noexcept = default;
+};
+
+struct BuildCmd {
+	[[=arg::short_name('j')]] int jobs = 4;
+	[[=arg::positional]] std::string file;
+	bool operator == (const BuildCmd&) const = default;
+};
+
+struct [[=ser::rename("run")]] RunCmd {
+	std::string target;
+	bool operator == (const RunCmd&) const = default;
+};
+
+struct CliCfg {
+	std::variant<BuildCmd, RunCmd> cmd;
+	bool color = true;
+	[[=arg::short_name('p')]] int port = 8080;
+	[[=arg::env("SUS_TEST_ENV_SECRET")]] std::string secret = "def";
+	std::chrono::nanoseconds timeout{ 5000 };
+	bool operator == (const CliCfg&) const = default;
+};
+
+struct ThrowOnZero {
+	int v = 0;
+	ThrowOnZero(int x) : v(x) {
+		if (x == 0) throw std::runtime_error("ctor_boom");
 	}
-	//{
-	//	auto ptr = logging_progress_bar::create("test", 0.1);
-	//	int r = 1'000'000'000;
-	//	ptr->set_range(r);
-	//	for (int i = 0; i < r; i++) {
-	//		ptr->add(1);
-	//	}
-	//	LOG(info)("done!");
-	//}
+	ThrowOnZero(ThrowOnZero&&) noexcept = default;
+	ThrowOnZero& operator = (ThrowOnZero&&) noexcept = default;
+};
+
+struct FlakyWriter {
+	bool fail = true;
+	std::string out;
+	io::status write(std::span<const std::byte> b) {
+		if (fail) return std::unexpected(io::errc::io_error);
+		out.append(reinterpret_cast<const char*>(b.data()), b.size());
+		return {};
+	}
+	io::status flush() noexcept { return {}; }
+	io::status finish() noexcept { return {}; }
+};
+
+struct ReentrantSyncLogger : logger {
+	int count = 0;
+	int flushed = 0;
+	void log(const log_record&) noexcept override {
+		++count;
+		LOG(info)("reentrant_sync_msg");
+	}
+	void flush() noexcept override { ++flushed; }
+};
+
+template<typename W>
+struct XorWriter {
+	W inner;
+	std::byte key;
+	io::status write(std::span<const std::byte> bytes) {
+		std::vector<std::byte> tmp(bytes.size());
+		for (size_t i = 0; i < bytes.size(); ++i) tmp[i] = bytes[i] ^ key;
+		return inner.write(tmp);
+	}
+	io::status write(std::string_view sv) { return write(io::as_bytes(sv)); }
+	io::status flush() { return inner.flush(); }
+	io::status finish() { return inner.finish(); }
+};
+
+template<typename R>
+struct XorReader {
+	R inner;
+	std::byte key;
+	io::result<size_t> read_some(std::span<std::byte> buf) {
+		auto got = inner.read_some(buf);
+		if (!got) return got;
+		for (size_t i = 0; i < *got; ++i) buf[i] ^= key;
+		return got;
+	}
+	io::status read_exact(std::span<std::byte> buf) { return io::read_exact_from(*this, buf); }
+};
+
+auto xor_enc(uint8_t k) {
+	return io::make_adaptor([k](auto&& w) {
+		return XorWriter<io::stored_stream_t<decltype(w)>>{ std::forward<decltype(w)>(w), std::byte(k) };
+	});
 }
 
-static void test_empty_logging() {
-	static constexpr int kT = 8;
-	static constexpr int kNumLogs = 1'000'000;
+auto xor_dec(uint8_t k) {
+	return io::make_adaptor([k](auto&& r) {
+		return XorReader<io::stored_stream_t<decltype(r)>>{ std::forward<decltype(r)>(r), std::byte(k) };
+	});
+}
+
+}
+
+namespace ns_alpha {
+struct State { int x = 0; bool operator == (const State&) const = default; };
+}
+namespace ns_beta {
+struct State { std::string s; bool operator == (const State&) const = default; };
+}
+struct [[=ser::type_id("sus.test.custom.v1")]] CustomWireId {
+	int v = 0;
+	bool operator == (const CustomWireId&) const = default;
+};
+
+template<>
+struct spaceless::ser::codec<MoveOnlyWire> {
+	using wire_type = int;
+	static int to_wire(const MoveOnlyWire& m) { return m.x; }
+	static MoveOnlyWire from_wire(int v) { return MoveOnlyWire(v); }
+};
+
+static void test_core_utilities() {
+	static_assert(is_bit_flags_v<PermAlias>);
+	static_assert(is_bit_flags_v<const Perm>);
+	static_assert(enum_type_name<PermAlias>() == "Perm");
+	CHECK(!enum_flags_cast<Perm>("read |").has_value());
+	CHECK(!enum_flags_cast<Perm>("| read").has_value());
+	CHECK(enum_flags_cast<Perm>("read | write").value() == (Perm::read | Perm::write));
+	CHECK(!enum_cast<SmallUnscoped>(100).has_value());
+	CHECK(enum_cast<SmallUnscoped>(1).value() == sm_one);
+	CHECK(enum_flags_name(NoZeroFlags(0)) == "0");
+	CHECK(enum_flags_cast<NoZeroFlags>("0").value() == NoZeroFlags(0));
+
+	int sg_hits = 0;
+	auto fn = [&] { ++sg_hits; };
+	{
+		auto g1 = scope_guard(fn);
+		auto g2 = std::move(g1);
+	}
+	CHECK(sg_hits == 1);
+
+	accumulator<double> acc;
+	acc += 1e16;
+	acc += 1.0;
+	acc += -1e16;
+	CHECK(static_cast<double>(acc) == 1.0);
+	acc += std::numeric_limits<double>::infinity();
+	CHECK(std::isinf(static_cast<double>(acc)));
+
+	rate_limited_counter rc;
+	CHECK(rc.update(std::numeric_limits<int64_t>::lowest(), 10).value().index == 1);
+	CHECK(!rc.update(std::numeric_limits<int64_t>::lowest() + 5, 10).has_value());
+	CHECK(rc.update(std::numeric_limits<int64_t>::lowest() + 10, 10).value().index == 2);
+
+	auto pb = std::make_shared<progress_bar>(100.0);
+	pb->set_range(0, 100);
+	auto sp = pb->sub(50);
+	sp->set_range(0, 10);
+	sp->set(5);
+	CHECK(sp->value() == 5.0 && pb->value() == 25.0);
+	sp->set_range(3, 3);
+	sp->add(1);
+	CHECK(std::isfinite(pb->value()));
+	pb->set_text("job");
+	CHECK(pb->text() == "job");
+
+	int r1 = 10, r2 = 20;
+	for (int& r : make_reference_range(r1, r2)) r += 1;
+	CHECK(r1 == 11 && r2 == 21);
+
+	auto ts = format_local_time(std::chrono::system_clock::now());
+	CHECK(ts.size() == 15 && ts[8] == '-');
+	std::string huge_fmt(200, 'X');
+	CHECK(format_local_time(std::chrono::system_clock::now(), huge_fmt.c_str()).empty());
+
+	mpsc_queue<ThrowOnZero> q(4);
+	try { q.enqueue(0); CHECK(false); }
+	catch (const std::runtime_error&) {}
+	q.enqueue(42);
+	CHECK(q.try_dequeue().value().v == 42);
+	bool cap1_threw = false;
+	try { mpsc_queue<int> bad(1); }
+	catch (const assert_error&) { cap1_threw = true; }
+	CHECK(cap1_threw);
+
+	int x = -1, y = 2;
+	try { ASSERT(x > y); CHECK(false); }
+	catch (const assert_error& e) {
+		CHECK(std::string_view(e.what()).find("-1 > 2") != std::string_view::npos);
+	}
+	int calls = 0;
+	auto bump = [&] { return ++calls; };
+	ASSERT(bump() == 1);
+	CHECK(calls == 1);
+	ASSERT(x < 0 && bump() == 2);
+	CHECK(calls == 2);
+
+	std::vector<int> v{ 1, 2, 3 };
+	CHECK(sus_test_format_from_log_tu(v) == SHOW(v));
+	static_assert(type_name<Packed>().ends_with("Packed"));
+	CHECK(SHOW_TYPE(x) == "type(x):\tint");
+	CHECK(DBG(std::string("temp_dbg_val")) == "temp_dbg_val");
+}
+
+static void test_io_and_platform() {
+	static_assert(io::BufferedByteWriter<io::buffered_writer<io::file_writer>>);
+	static_assert(io::ContiguousByteReader<io::buffered_reader<io::file_reader>>);
+	static_assert(!std::constructible_from<io::any_writer, io::string_writer&>);
+	static_assert(!std::constructible_from<io::any_reader, io::span_reader&>);
+	static_assert(std::constructible_from<io::any_writer, io::writer_ref>);
+	static_assert(std::constructible_from<io::any_reader, io::reader_ref>);
+
+	io::buffer_writer bw;
+	CHECK(bw.write("abcdefgh").has_value());
+	for (int i = 0; i < 5; ++i)
+		CHECK(bw.write(bw.data()).has_value());
+	CHECK(bw.size() == 8 * 32);
+
+	FlakyWriter fw;
+	{
+		io::buffered_writer bfw(fw, 32);
+		CHECK(bfw.write("retry_me").has_value());
+		CHECK(!bfw.flush().has_value());
+		CHECK(bfw.pending().size() == 8);
+		fw.fail = false;
+		CHECK(bfw.flush().has_value());
+		CHECK(fw.out == "retry_me");
+	}
+
+	auto tmp = platform::create_temp_file("sus_unit_", ".bin");
+	CHECK(tmp.handle.valid());
+	{
+		auto w = io::file_writer::adopt(std::move(tmp.handle));
+		CHECK(w.write("line1\nline2\r\nline3").has_value());
+	}
+	CHECK(io::read_file_string(tmp.path).value() == "line1\nline2\r\nline3");
+
+	{
+		auto fin = io::file_reader(tmp.path) | io::buffered(8);
+		std::string line;
+		CHECK(io::read_line(fin, line).value() && line == "line1");
+		CHECK(io::read_line(fin, line).value() && line == "line2");
+		CHECK(io::read_line(fin, line).value() && line == "line3");
+		CHECK(!io::read_line(fin, line).value());
+	}
+
+	{
+		auto fout = xor_enc(0x5A) | io::buffered(16) | io::file_writer(tmp.path);
+		CHECK(fout.write("standalone_io_pipe").has_value());
+		CHECK(fout.finish().has_value());
+
+		auto fin = io::file_reader(tmp.path) | io::buffered(16) | xor_dec(0x5A);
+		CHECK(io::read_all_string(fin).value() == "standalone_io_pipe");
+	}
+
+	io::string_writer sw;
+	auto& sw_ref = (io::identity_adaptor() | sw);
+	CHECK(&sw_ref == &sw);
+	io::any_writer aw{ io::writer_ref(sw) };
+	CHECK(aw.write("via_ref").has_value());
+	CHECK(sw.str() == "via_ref");
+
+	std::filesystem::remove(tmp.path);
+}
+
+static void test_serialize_any_cli() {
+	static_assert(!ser::is_bitwise_serializable<RefStruct>());
+	static_assert(!ser::is_bitwise_serializable<BitfieldStruct>());
+	static_assert(!ser::is_bitwise_serializable<long double>());
+	static_assert(!ser::is_bitwise_serializable<SmallUnscoped>());
+	static_assert(!ser::is_bitwise_serializable<BoolEnum>());
+	static_assert(!ser::is_bitwise_serializable<std::array<int, 0>>());
+	static_assert(ser::is_bitwise_serializable<Packed>());
+
+	std::array<int, 0> zarr{};
+	(void)ser::from_binary<std::array<int, 0>>(ser::to_binary(zarr).value()).value();
+
+	std::vector<long double> ldv{ 1.5L, 2.25L };
+	auto ldl = ser::from_binary<std::list<long double>>(ser::to_binary(ldv).value()).value();
+	CHECK(ldl.size() == 2 && ldl.front() == 1.5L && ldl.back() == 2.25L);
+
+	CHECK(ser::from_binary<BoolEnum>(ser::to_binary(BoolEnum::on).value()).value() == BoolEnum::on);
+
+	Derived d;
+	d.base_id = 7;
+	d.tag = "base_ok";
+	d.score = 9.5;
+	auto db = ser::to_binary(d, { .embed_schema = true }).value();
+	CHECK(ser::from_binary<Derived>(db).value() == d);
+	CHECK(ser::read_binary_schema(db).has_value());
+	CHECK(ser::from_json<Derived>(ser::to_json(d).value()).value() == d);
+	CHECK(std::format("{}", d).find("base_id: 7") != std::string::npos);
+
+	RichItem ri{ 42, "hi", { std::byte(1), std::byte(2) }, { 3, 4 }, { { 10, "ten" } }, std::string("ok"), Packed{ 5, 6 } };
+	CHECK(ser::from_binary<RichItem>(ser::to_binary(ri, { .embed_schema = true }).value()).value() == ri);
+	CHECK(ser::from_json<RichItem>(ser::to_json(ri, { .pretty = true }).value()).value() == ri);
+
+	std::vector<std::byte> trunc_pkt = {
+		std::byte('S'), std::byte('U'), std::byte('S'), std::byte('B'),
+		std::byte(1), std::byte(0),
+		std::byte(0x80), std::byte(0x80), std::byte(0x80), std::byte(0x60),
+	};
+	CHECK(ser::from_binary<std::string>(trunc_pkt).error().code == ser::errc::eof);
+
+	std::pair<std::string, std::string> bigp{ std::string(100, 'a'), std::string(100, 'b') };
+	auto bigp_bin = ser::to_binary(bigp).value();
+	CHECK(ser::from_binary<decltype(bigp)>(bigp_bin, { .max_allocation_bytes = 150 }).error().code == ser::errc::limit_exceeded);
+
+	using Var = std::variant<int, std::string>;
+	CHECK(std::get<std::string>(ser::from_json<Var>(R"({"value":"rev","index":1})").value()) == "rev");
+	CHECK(!ser::from_json<int>("01").has_value());
+	CHECK(!ser::from_json<double>("1.").has_value());
+	CHECK(!ser::from_json<double>(".5").has_value());
+	CHECK(!ser::from_json<Packed>(R"({"a":1,"b":2,"ignored":+})").has_value());
+	CHECK(!ser::from_json<Var>(R"({"index":0,"value":1,})").has_value());
+	CHECK(!ser::from_json<std::string>(R"("\uDC00")").has_value());
+	CHECK(ser::from_json<NoZeroFlags>(ser::to_json(NoZeroFlags(0)).value()).value() == NoZeroFlags(0));
+
+	bool nan_threw = false;
+	try { (void)std::format("{}", ser::as_json(std::numeric_limits<double>::quiet_NaN())); }
+	catch (const std::format_error&) { nan_threw = true; }
+	CHECK(nan_threw);
+	CHECK(ser::to_text(std::string("a\x1b""b")) == R"("a\x1bb")");
+
+	auto saved_pipe = ser::write(std::string("owned_temp_for_pipe")) | ser::json();
+	CHECK((std::move(saved_pipe) | ser::to_string()).value() == "\"owned_temp_for_pipe\"");
+
+	auto tmp = platform::create_temp_file("sus_ser_", ".bin");
+	tmp.handle.reset();
+	CHECK((ser::write(ri) | ser::binary() | xor_enc(0x33) | io::buffered(32) | io::file_writer(tmp.path)).has_value());
+	auto ri2 = (io::file_reader(tmp.path) | io::buffered(32) | xor_dec(0x33) | ser::binary() | ser::read<RichItem>()).value();
+	CHECK(ri == ri2);
+
+	for (ser::any_format fmt : { ser::any_format(ser::binary()), ser::any_format(ser::json()) }) {
+		{
+			ser::any_serializer s(fmt, io::buffered() | io::file_writer(tmp.path));
+			CHECK(s.write(ri).has_value());
+			CHECK(s.finish().has_value());
+		}
+		{
+			ser::any_deserializer dec(fmt, io::file_reader(tmp.path) | io::buffered());
+			CHECK(dec.read<RichItem>().value() == ri);
+		}
+	}
+	std::filesystem::remove(tmp.path);
+
+	spaceless::any sa = ns_alpha::State{ 11 };
+	spaceless::any sb = ns_beta::State{ "beta" };
+	CHECK(sa.type_name() == "ns_alpha::State" && sb.type_name() == "ns_beta::State");
+	CHECK(ser::from_binary<spaceless::any>(ser::to_binary(sa).value()).value() == sa);
+	CHECK(ser::from_json<spaceless::any>(ser::to_json(sb).value()).value() == sb);
+
+	register_any_type<CustomWireId>();
+	CHECK(ser::from_json<spaceless::any>(R"({"$type":"sus.test.custom.v1","$value":{"v":55}})").value().as<CustomWireId>() == CustomWireId{ 55 });
+
+	spaceless::any self = std::string("self_assign_long_string_payload_for_heap");
+	self = self.as<std::string>();
+	CHECK(self.as<std::string>() == "self_assign_long_string_payload_for_heap");
+
+	unique_any ua;
+	ua.emplace<MoveOnlyWire>(88);
+	auto ua_bin = ser::to_binary(ua).value();
+	CHECK(ser::from_binary<unique_any>(ua_bin).value().as<MoveOnlyWire>().x == 88);
+	CHECK(!ser::from_binary<spaceless::any>(ua_bin).has_value());
+
+	CliCfg cfg;
+	cfg.cmd = BuildCmd{ 8, "-weird.cpp" };
+	cfg.color = false;
+	cfg.port = 9090;
+	cfg.secret = "my_secret";
+	cfg.timeout = std::chrono::nanoseconds(15000);
+	auto argv = ser::to_argv(cfg);
+	std::vector<std::string_view> sv(argv.begin(), argv.end());
+	CHECK(arg::parse<CliCfg>(sv).value() == cfg);
+
+	CliCfg ov = cfg;
+	std::vector<std::string_view> ov_args = { "-p=7777", "BuildCmd", "-j=16" };
+	CHECK(arg::parse_overlay(ov, ov_args).has_value());
+	CHECK(ov.port == 7777 && std::get<BuildCmd>(ov.cmd).jobs == 16 && std::get<BuildCmd>(ov.cmd).file == "-weird.cpp");
+	std::vector<std::string_view> huge_dur = { "--timeout=10000000000s", "run" };
+	CHECK(!arg::parse<CliCfg>(huge_dur).has_value());
+}
+
+static void test_logging() {
+	auto sl = std::make_unique<ReentrantSyncLogger>();
+	auto* sl_ptr = sl.get();
+	logging::register_sync_logger(std::move(sl));
+
+	static io::string_writer sw;
+	logging::register_logger(log_sink() | log_format_single_line() | io::buffered() | sw);
+
 	std::vector<std::jthread> threads;
-	for (int i = 0; i < kT; i++)
-		threads.emplace_back([id = i] {
-			for (int i = 0; i < kNumLogs / kT; i++)
-				LOG(info)("T{} {}", id, i);
+	for (int t = 0; t < 4; ++t) {
+		threads.emplace_back([t] {
+			for (int i = 0; i < 100; ++i)
+				LOG(info)("mt_{}_{}", t, i);
 		});
-	for (auto&& t : threads)
-		t.join();
-}
+	}
+	threads.clear();
 
-}
-
-int main(int argc, char **argv) {
-	init(argc, argv, { .logging_option = logging::init_option::all });
-	logging::set_level(log_level::debug);
-
-	timer t("program");
-
-	// test_empty_logging();
-
-	use_progress_bar();
-
-	// use_logging();
-
-	// use_assert();
+	for (int i = 0; i < 10; ++i)
+		LOG(info, every(2), first(3))("rl_{}", i);
 
 	logging::flush();
+	CHECK(sl_ptr->flushed >= 1);
+	CHECK(sl_ptr->count >= 400);
+	CHECK(sw.str().find("mt_3_99") != std::string::npos);
+	CHECK(sw.str().find("rl_0") != std::string::npos);
+	CHECK(sw.str().find("rl_1") == std::string::npos);
+	CHECK(sw.str().find("rl_4") != std::string::npos);
+	CHECK(sw.str().find("rl_6") == std::string::npos);
+}
+
+#if !defined(_WIN32)
+static int run_crash_subtest(const char* exe, const char* child_flag, const char* expected_banner) {
+	auto dir = std::filesystem::temp_directory_path() / ("sus_ctest_" + std::to_string(::getpid()));
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+
+	pid_t pid = ::fork();
+	if (pid == 0) {
+		(void)::freopen("/dev/null", "w", stderr);
+		::execl(exe, exe, child_flag, dir.c_str(), nullptr);
+		::_exit(127);
+	}
+	int status = 0;
+	(void)::waitpid(pid, &status, 0);
+
+	std::string log_content;
+	for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+		if (entry.path().extension() == ".log")
+			log_content = io::read_file_string(entry.path()).value_or("");
+	}
+	std::filesystem::remove_all(dir);
+
+	size_t p_pre = log_content.find("pre_crash_9");
+	size_t p_ban = log_content.find(expected_banner);
+	size_t p_cb = log_content.find("on_crash_cb_ok");
+	if (p_pre == std::string::npos || p_ban == std::string::npos || p_cb == std::string::npos || !(p_pre < p_ban && p_ban < p_cb)) {
+		std::fprintf(stderr, "Crash test failed for %s:\n%s\n", expected_banner, log_content.c_str());
+		return 1;
+	}
+	return 0;
+}
+#endif
+
+int main(int argc, char** argv) {
+	if (argc == 3 && (std::string_view(argv[1]) == "--child-segv" || std::string_view(argv[1]) == "--child-term")) {
+		bool is_segv = std::string_view(argv[1]) == "--child-segv";
+		std::filesystem::current_path(argv[2]);
+		init(argc, argv, {
+			.logging_option = { .flags = logging::init_option::use_default_file_logger, .level = log_level::info },
+			.crash_option = {
+				.flags = crash::init_option::catch_signals | crash::init_option::catch_terminate | crash::init_option::flush_logs | crash::init_option::print_stacktrace,
+				.dump_path = {},
+				.on_crash = [](const crash_info&) {
+					LOG(error)("on_crash_cb_ok");
+					logging::flush();
+				},
+			},
+		});
+		for (int i = 0; i < 10; ++i)
+			LOG(info)("pre_crash_{}", i);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		if (is_segv) ::raise(SIGSEGV);
+		else throw std::runtime_error("terminate_boom");
+		return 0;
+	}
+
+#if !defined(_WIN32)
+	if (argc == 2 && std::string_view(argv[1]) == "--run-crash-segv")
+		return run_crash_subtest(argv[0], "--child-segv", "=== CRASH: SIGSEGV ===");
+	if (argc == 2 && std::string_view(argv[1]) == "--run-crash-terminate")
+		return run_crash_subtest(argv[0], "--child-term", "terminate_boom");
+#endif
+
+	init(argc, argv, {
+		.logging_option = { .flags = logging::init_option::none, .level = log_level::info },
+		.crash_option = { .flags = crash::init_option::none, .dump_path = {}, .on_crash = {} },
+	});
+
+	test_core_utilities();
+	test_io_and_platform();
+	test_serialize_any_cli();
+	test_logging();
+
+	std::puts("ALL_SUS_TESTS_OK");
 	return 0;
 }

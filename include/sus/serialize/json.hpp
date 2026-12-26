@@ -247,6 +247,8 @@ public:
 		return write_char('}');
 	}
 
+	[[nodiscard]] const json_options& options() const noexcept { return opt_; }
+
 	[[nodiscard]] error last_error(errc code) const {
 		return { code, static_cast<size_t>(written_), error_msg_ };
 	}
@@ -335,6 +337,12 @@ public:
 		}
 		std::underlying_type_t<E> raw{};
 		if (auto r = read_int(raw); !r) return r;
+		if constexpr (!std::is_scoped_enum_v<E>) {
+			auto e = enum_cast<E>(raw);
+			if (!e) return fail(errc::invalid_format, "unknown enum value");
+			v = *e;
+			return {};
+		}
 		v = static_cast<E>(raw);
 		return {};
 	}

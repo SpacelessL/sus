@@ -21,14 +21,36 @@ namespace spaceless {
 
 namespace detail {
 
+consteval std::string_view qualified_reflection_name(std::meta::info r) {
+	if (std::meta::has_identifier(r)) {
+		std::vector<std::string_view> parts;
+		parts.push_back(std::meta::identifier_of(r));
+		auto cur = r;
+		while (std::meta::has_parent(cur)) {
+			cur = std::meta::parent_of(cur);
+			if (cur == ^^::) break;
+			if (std::meta::has_identifier(cur))
+				parts.push_back(std::meta::identifier_of(cur));
+		}
+		std::string full;
+		for (size_t i = parts.size(); i > 0; --i) {
+			if (!full.empty()) full += "::";
+			full += parts[i - 1];
+		}
+		return std::define_static_string(full);
+	}
+	return std::meta::display_string_of(r);
+}
+
 template<typename T>
 consteval std::string_view any_type_name() {
 	using U = std::remove_cvref_t<T>;
 	constexpr auto r = std::meta::dealias(^^U);
-	if constexpr (std::meta::has_identifier(r))
-		return std::meta::identifier_of(r);
-	else
-		return std::meta::display_string_of(r);
+	if constexpr (std::is_class_v<U> || std::is_enum_v<U>) {
+		if constexpr (!std::meta::annotations_of_with_type(r, ^^ser::type_id).empty())
+			return std::meta::extract<ser::type_id>(std::meta::annotations_of_with_type(r, ^^ser::type_id)[0]).name;
+	}
+	return qualified_reflection_name(r);
 }
 
 template<typename T>
@@ -193,6 +215,7 @@ struct any_registrar {
 					ser::json_decoder dec(r, opt);
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
+					if (auto res = dec.ensure_eof(); !res) return res;
 					any_construct<T, SboSize>(storage, std::move(val));
 					return {};
 				},
@@ -258,7 +281,8 @@ public:
 	template<typename T, typename U = std::decay_t<T>>
 	requires (!std::same_as<U, basic_any> && (!Copyable || std::is_copy_constructible_v<U>))
 	basic_any& operator = (T&& value) {
-		emplace<U>(std::forward<T>(value));
+		basic_any tmp(std::forward<T>(value));
+		*this = std::move(tmp);
 		return *this;
 	}
 
@@ -339,19 +363,27 @@ public:
 	}
 
 	[[nodiscard]] const detail::any_vtable* vtable() const noexcept { return vtable_; }
-	[[nodiscard]] void* raw_storage() noexcept { return storage_; }
 	[[nodiscard]] const void* raw_ptr() const noexcept {
 		return vtable_ ? vtable_->ptr(const_cast<std::byte*>(storage_)) : nullptr;
 	}
-	void adopt(const detail::any_vtable* vt) noexcept { vtable_ = vt; }
 
 private:
+	friend struct ser::codec<basic_any<SboSize, Copyable>>;
+
+	[[nodiscard]] void* raw_storage() noexcept { return storage_; }
+	void adopt(const detail::any_vtable* vt) noexcept { vtable_ = vt; }
+
 	alignas(std::max_align_t) std::byte storage_[SboSize < sizeof(void*) ? sizeof(void*) : SboSize]{};
 	const detail::any_vtable* vtable_ = nullptr;
 };
 
 using any = basic_any<32, true>;
 using unique_any = basic_any<32, false>;
+
+template<typename T, size_t SboSize = 32>
+inline void register_any_type() noexcept {
+	(void)&detail::any_registrar<std::decay_t<T>, SboSize>::registered;
+}
 
 namespace ser {
 
@@ -394,6 +426,10 @@ struct codec<basic_any<SboSize, Copyable>> {
 		io::span_reader sr(payload);
 		io::reader_ref ref(sr);
 		if (auto r = f->decode_binary(a.raw_storage(), SboSize, ref); !r) return r;
+		if (sr.remaining() != 0) {
+			f->vtable->destroy(a.raw_storage());
+			return std::unexpected(errc::invalid_format);
+		}
 		a.adopt(f->vtable);
 		return {};
 	}
@@ -410,7 +446,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 		if (auto r = enc.write_raw(",\"$value\":"); !r) return r;
 		io::string_writer tmp(64);
 		io::writer_ref ref(tmp);
-		if (auto r = vt->encode_json(a.raw_ptr(), ref, {}); !r) return r;
+		if (auto r = vt->encode_json(a.raw_ptr(), ref, enc.options()); !r) return r;
 		if (auto r = enc.write_raw(tmp.str()); !r) return r;
 		return enc.write_char('}');
 	}
@@ -446,7 +482,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 		}
 		io::string_writer tmp(64);
 		io::writer_ref ref(tmp);
-		if (auto r = vt->encode_text(a.raw_ptr(), ref, {}); !r) return r;
+		if (auto r = vt->encode_text(a.raw_ptr(), ref, enc.options()); !r) return r;
 		return enc.write_raw(tmp.str());
 	}
 };

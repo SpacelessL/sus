@@ -128,7 +128,10 @@ public:
 
 	template<Enum E>
 	[[nodiscard]] status write_enum(E v) {
-		return write_int(std::to_underlying(v));
+		if constexpr (std::is_same_v<std::underlying_type_t<E>, bool>)
+			return write_bool(std::to_underlying(v));
+		else
+			return write_int(std::to_underlying(v));
 	}
 
 	[[nodiscard]] status write_string(std::string_view sv) {
@@ -158,8 +161,10 @@ public:
 
 	template<typename T, size_t N>
 	[[nodiscard]] status write_fixed_array(const std::array<T, N>& arr) {
-		if constexpr (is_bitwise_serializable<T>())
-			return write_raw({ reinterpret_cast<const std::byte*>(arr.data()), sizeof(arr) });
+		if constexpr (N == 0)
+			return {};
+		else if constexpr (is_bitwise_serializable<T>())
+			return write_raw({ reinterpret_cast<const std::byte*>(arr.data()), N * sizeof(T) });
 		else {
 			for (const auto& elem : arr)
 				if (auto r = serialize(*this, elem); !r) return r;
@@ -330,7 +335,18 @@ public:
 	template<Enum E>
 	[[nodiscard]] status read_enum(E& v) {
 		std::underlying_type_t<E> raw{};
-		if (auto r = read_int(raw); !r) return r;
+		if constexpr (std::is_same_v<std::underlying_type_t<E>, bool>) {
+			if (auto r = read_bool(raw); !r) return r;
+		}
+		else {
+			if (auto r = read_int(raw); !r) return r;
+		}
+		if constexpr (!std::is_scoped_enum_v<E>) {
+			auto e = enum_cast<E>(raw);
+			if (!e) return fail(errc::invalid_format, "unknown enum value");
+			v = *e;
+			return {};
+		}
 		v = static_cast<E>(raw);
 		return {};
 	}
@@ -382,8 +398,10 @@ public:
 
 	template<typename T, size_t N>
 	[[nodiscard]] status read_fixed_array(std::array<T, N>& arr) {
-		if constexpr (is_bitwise_serializable<T>())
-			return read_raw({ reinterpret_cast<std::byte*>(arr.data()), sizeof(arr) });
+		if constexpr (N == 0)
+			return {};
+		else if constexpr (is_bitwise_serializable<T>())
+			return read_raw({ reinterpret_cast<std::byte*>(arr.data()), N * sizeof(T) });
 		else {
 			for (auto& elem : arr)
 				if (auto r = deserialize(*this, elem); !r) return r;

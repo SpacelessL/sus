@@ -299,6 +299,8 @@ public:
 		}
 	}
 
+	[[nodiscard]] const text_options& options() const noexcept { return opt_; }
+
 private:
 	status write_newline_indent() {
 		return detail::write_indent(*this, depth_, opt_.indent);
@@ -338,17 +340,6 @@ template<typename T>
 [[nodiscard]] auto as_json(const T& value, json_options opt = {}) noexcept {
 	return json_wrapper<T>{ value, opt };
 }
-
-}
-
-namespace detail {
-
-template<typename T>
-requires (ser::detail::is_text_serializable<T>())
-struct format_arg_hook<T> {
-	static constexpr bool specialized = true;
-	static auto wrap(const T& x) noexcept { return ser::as_text(x); }
-};
 
 }
 }

@@ -171,7 +171,8 @@ for (bool sus_detail_log_ = !(uint8_t(lvl) < SUS_LOG_LEVEL || (lvl) < ::spaceles
 namespace detail {
 
 template<typename T>
-decltype(auto) dbg_log(const char* expr, T&& value, std::source_location loc = std::source_location::current()) {
+std::conditional_t<std::is_lvalue_reference_v<T>, T, std::remove_cvref_t<T>>
+dbg_log(const char* expr, T&& value, std::source_location loc = std::source_location::current()) {
 	if (logging::level() <= log_level::debug)
 		log_dispatcher(loc).get_proxy(log_level::debug)("{} = {}", expr, format_arg(value));
 	return std::forward<T>(value);

@@ -22,9 +22,14 @@ static any_registry_store& get_store() {
 bool register_any_factory(const any_factory& factory) {
 	auto& store = get_store();
 	std::lock_guard guard(store.mutex);
-	for (const auto& f : store.factories)
-		if (f.type_hash == factory.type_hash && f.sbo_size == factory.sbo_size)
-			return true;
+	for (const auto& f : store.factories) {
+		if (f.sbo_size != factory.sbo_size) continue;
+		if (f.type_hash == factory.type_hash || f.type_name == factory.type_name) {
+			if (f.vtable == factory.vtable)
+				return true;
+			ASSERT(false, "spaceless::any wire type collision", f.type_name, factory.type_name);
+		}
+	}
 	store.factories.push_back(factory);
 	return true;
 }

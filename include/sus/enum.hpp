@@ -223,9 +223,8 @@ template<Enum E>
 
 template<Enum E>
 [[nodiscard]] constexpr std::optional<E> enum_cast(std::underlying_type_t<E> value) noexcept {
-	E e = static_cast<E>(value);
 	for (E v : detail::enum_meta<E>::values)
-		if (v == e) return e;
+		if (std::to_underlying(v) == value) return v;
 	return std::nullopt;
 }
 
@@ -326,6 +325,7 @@ requires std::predicate<Pred, char, char>
 	using U = std::make_unsigned_t<std::underlying_type_t<E>>;
 	str = detail::trim_sv(str);
 	if (str.empty()) return std::nullopt;
+	if (str == "0") return static_cast<E>(0);
 	U acc = 0;
 	while (true) {
 		size_t bar = str.find('|');

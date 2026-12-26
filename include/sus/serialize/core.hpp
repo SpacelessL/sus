@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <meta>
 #include <optional>
 #include <ranges>
@@ -63,6 +64,11 @@ inline constexpr formattable_t formattable{};
 struct rename {
 	const char* name;
 	consteval rename(std::string_view s) : name(std::define_static_string(s)) {}
+};
+
+struct type_id {
+	const char* name;
+	consteval type_id(std::string_view s) : name(std::define_static_string(s)) {}
 };
 
 template<typename T>
@@ -245,12 +251,27 @@ consteval std::string_view field_name(std::meta::info m) {
 }
 
 template<typename T>
-consteval auto reflected_members() {
+consteval void collect_reflected_members(std::vector<std::meta::info>& out) {
+	constexpr auto r = std::meta::dealias(^^T);
 	constexpr auto ctx = std::meta::access_context::unchecked();
-	std::vector<std::meta::info> out;
-	for (auto m : std::meta::nonstatic_data_members_of(^^T, ctx))
+	for (auto b : std::meta::bases_of(r, ctx)) {
+		if (std::meta::is_virtual(b))
+			continue;
+	}
+	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
+		static_assert(!std::meta::is_virtual(b), "Virtual base classes cannot be serialized");
+		using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
+		collect_reflected_members<BaseT>(out);
+	}
+	for (auto m : std::meta::nonstatic_data_members_of(r, ctx))
 		if (!is_field_skipped(m))
 			out.push_back(m);
+}
+
+template<typename T>
+consteval auto reflected_members() {
+	std::vector<std::meta::info> out;
+	collect_reflected_members<T>(out);
 	return out;
 }
 
@@ -328,13 +349,28 @@ consteval bool is_serializable() {
 	else if constexpr (SetLike<U> || SequenceContainer<U>)
 		return is_serializable<std::ranges::range_value_t<U>, RequireDeserializable>();
 	else if constexpr (ReflectedStruct<U>) {
+		constexpr auto r = std::meta::dealias(^^U);
 		constexpr auto ctx = std::meta::access_context::unchecked();
 		bool ok = true;
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
-			if constexpr (!is_field_skipped(m)) {
-				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
-				if constexpr (!is_serializable<FT, RequireDeserializable>())
+		template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
+			if constexpr (std::meta::is_virtual(b))
+				ok = false;
+			else {
+				using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
+				if constexpr (!is_serializable<BaseT, RequireDeserializable>())
 					ok = false;
+			}
+		}
+		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
+			if constexpr (!is_field_skipped(m)) {
+				using RawFT = typename [:std::meta::type_of(m):];
+				if constexpr (std::meta::is_bit_field(m) || (RequireDeserializable && (std::is_reference_v<RawFT> || std::is_const_v<RawFT>)))
+					ok = false;
+				else {
+					using FT = std::remove_cvref_t<RawFT>;
+					if constexpr (!is_serializable<FT, RequireDeserializable>())
+						ok = false;
+				}
 			}
 		}
 		return ok;
@@ -361,26 +397,79 @@ template<typename T>
 		return {};
 }
 
+namespace detail {
+
+template<typename Base, typename Derived>
+constexpr decltype(auto) cast_to_base(Derived&& obj) noexcept {
+	if constexpr (std::is_const_v<std::remove_reference_t<Derived>>)
+		return static_cast<const Base&>(obj);
+	else if constexpr (std::is_lvalue_reference_v<Derived>)
+		return static_cast<Base&>(obj);
+	else
+		return static_cast<Base&&>(obj);
+}
+
+template<typename T, typename Fn>
+constexpr void for_each_field_impl(T&& obj, size_t& idx, Fn&& fn) {
+	using U = std::remove_cvref_t<T>;
+	constexpr auto r = std::meta::dealias(^^U);
+	constexpr auto ctx = std::meta::access_context::unchecked();
+	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
+		static_assert(!std::meta::is_virtual(b), "Virtual base classes cannot be serialized");
+		using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
+		for_each_field_impl(cast_to_base<BaseT>(std::forward<T>(obj)), idx, fn);
+	}
+	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
+		if constexpr (!is_field_skipped(m)) {
+			static_assert(!std::meta::is_bit_field(m), "Bit-field members cannot be serialized automatically");
+			using RawFT = typename [:std::meta::type_of(m):];
+			static_assert(!std::is_reference_v<RawFT>, "Reference members cannot be serialized automatically");
+			using FT = std::remove_cvref_t<RawFT>;
+			field_info<FT> cur{
+				.name = field_name(m),
+				.index = idx++,
+				.is_omittable = is_field_omittable(m),
+			};
+			fn(cur, std::forward<T>(obj).[:m:]);
+		}
+	}
+}
+
+template<typename T, typename Fn>
+constexpr void for_each_field_type_impl(size_t& idx, Fn&& fn) {
+	using U = std::remove_cvref_t<T>;
+	constexpr auto r = std::meta::dealias(^^U);
+	constexpr auto ctx = std::meta::access_context::unchecked();
+	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
+		static_assert(!std::meta::is_virtual(b), "Virtual base classes cannot be serialized");
+		using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
+		for_each_field_type_impl<BaseT>(idx, fn);
+	}
+	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
+		if constexpr (!is_field_skipped(m)) {
+			static_assert(!std::meta::is_bit_field(m), "Bit-field members cannot be serialized automatically");
+			using RawFT = typename [:std::meta::type_of(m):];
+			static_assert(!std::is_reference_v<RawFT>, "Reference members cannot be serialized automatically");
+			using FT = std::remove_cvref_t<RawFT>;
+			field_info<FT> info{
+				.name = field_name(m),
+				.index = idx++,
+				.is_omittable = is_field_omittable(m),
+			};
+			fn(info);
+		}
+	}
+}
+
+}
+
 template<typename T, typename Fn>
 constexpr void for_each_field(T&& obj, Fn&& fn) {
 	using U = std::remove_cvref_t<T>;
 	static_assert(detail::ReflectedStruct<U>, "Type is not a reflected struct");
 	static_assert(detail::check_unique_field_names<U>(), "Duplicate serialized field name");
-	constexpr auto ctx = std::meta::access_context::unchecked();
 	size_t idx = 0;
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
-		if constexpr (!detail::is_field_skipped(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
-			constexpr field_info<FT> info{
-				.name = detail::field_name(m),
-				.index = 0,
-				.is_omittable = detail::is_field_omittable(m),
-			};
-			field_info<FT> cur = info;
-			cur.index = idx++;
-			fn(cur, std::forward<T>(obj).[:m:]);
-		}
-	}
+	detail::for_each_field_impl(std::forward<T>(obj), idx, fn);
 }
 
 template<typename T, typename Fn>
@@ -388,51 +477,52 @@ constexpr void for_each_field_type(Fn&& fn) {
 	using U = std::remove_cvref_t<T>;
 	static_assert(detail::ReflectedStruct<U>, "Type is not a reflected struct");
 	static_assert(detail::check_unique_field_names<U>(), "Duplicate serialized field name");
-	constexpr auto ctx = std::meta::access_context::unchecked();
 	size_t idx = 0;
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
-		if constexpr (!detail::is_field_skipped(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
-			field_info<FT> info{
-				.name = detail::field_name(m),
-				.index = idx++,
-				.is_omittable = detail::is_field_omittable(m),
-			};
-			fn(info);
-		}
-	}
+	detail::for_each_field_type_impl<U>(idx, fn);
 }
 
 template<typename T>
 [[nodiscard]] consteval bool is_bitwise_serializable() {
-	using U = std::remove_cvref_t<T>;
+	if constexpr (std::is_reference_v<T> || std::is_volatile_v<T>)
+		return false;
+	using U = std::remove_cv_t<T>;
 	if constexpr (std::endian::native != std::endian::little)
 		return false;
 	else if constexpr (detail::has_custom_codec<U>() || detail::has_member_ser_or_deser<U>())
 		return false;
 	else if constexpr (std::is_same_v<U, bool>)
 		return false;
-	else if constexpr (std::is_arithmetic_v<U> || std::is_enum_v<U>)
+	else if constexpr (std::is_integral_v<U>)
 		return true;
+	else if constexpr (std::is_floating_point_v<U>)
+		return std::numeric_limits<U>::is_iec559 && (sizeof(U) == 4 || sizeof(U) == 8);
+	else if constexpr (std::is_scoped_enum_v<U>)
+		return !std::is_same_v<std::underlying_type_t<U>, bool>;
 	else if constexpr (detail::is_std_array<U>::value) {
 		using E = typename U::value_type;
-		return is_bitwise_serializable<E>() && sizeof(U) == sizeof(E) * std::tuple_size_v<U>;
+		return std::tuple_size_v<U> > 0 && is_bitwise_serializable<E>() && sizeof(U) == sizeof(E) * std::tuple_size_v<U>;
 	}
 	else if constexpr (detail::ReflectedStruct<U> && std::is_trivially_copyable_v<U>) {
+		constexpr auto r = std::meta::dealias(^^U);
 		constexpr auto ctx = std::meta::access_context::unchecked();
-		if constexpr (!std::meta::bases_of(^^U, ctx).empty())
+		if constexpr (!std::meta::bases_of(r, ctx).empty())
 			return false;
 		size_t total = 0;
 		bool ok = true;
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
-			if constexpr (detail::is_field_skipped(m))
+		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
+			if constexpr (detail::is_field_skipped(m) || std::meta::is_bit_field(m))
 				ok = false;
 			else {
-				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
-				if constexpr (!is_bitwise_serializable<FT>())
+				using RawFT = typename [:std::meta::type_of(m):];
+				if constexpr (std::is_reference_v<RawFT> || std::is_const_v<RawFT> || std::is_volatile_v<RawFT>)
 					ok = false;
-				else
-					total += sizeof(FT);
+				else if constexpr (!is_bitwise_serializable<RawFT>())
+					ok = false;
+				else {
+					if (std::meta::offset_of(m).bytes != static_cast<std::ptrdiff_t>(total))
+						ok = false;
+					total += sizeof(RawFT);
+				}
 			}
 		}
 		return ok && total == sizeof(U);

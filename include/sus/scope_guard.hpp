@@ -33,7 +33,7 @@ public:
 	scope_guard& operator = (const scope_guard&) = delete;
 
 	scope_guard(scope_guard&& rhs) noexcept(std::is_nothrow_move_constructible_v<func_t> && std::is_nothrow_move_constructible_v<arg_tuple_t>)
-		: active_(rhs.active_), func_(std::move(rhs.func_)), args_(std::move(rhs.args_)) { rhs.active_ = false; }
+		: active_(rhs.active_), func_(std::forward<func_t>(rhs.func_)), args_(std::move(rhs.args_)) { rhs.active_ = false; }
 
 private:
 	bool active_;

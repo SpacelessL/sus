@@ -78,16 +78,26 @@ public:
 	}
 
 	status write(std::span<const std::byte> bytes) {
+		if (bytes.empty()) return {};
 		size_t old_size = data_.size();
+		if (bytes.size() > data_.max_size() - old_size)
+			return std::unexpected(errc::buffer_too_small);
+		uintptr_t src = reinterpret_cast<uintptr_t>(bytes.data());
+		uintptr_t beg = reinterpret_cast<uintptr_t>(data_.data());
+		uintptr_t end = beg + old_size;
+		bool aliased = old_size > 0 && src >= beg && src < end;
+		size_t alias_off = aliased ? static_cast<size_t>(src - beg) : 0;
 		data_.resize(old_size + bytes.size());
-		if (!bytes.empty())
-			std::memcpy(data_.data() + old_size, bytes.data(), bytes.size());
+		const std::byte* from = aliased ? data_.data() + alias_off : bytes.data();
+		std::memcpy(data_.data() + old_size, from, bytes.size());
 		return {};
 	}
 	status write(std::string_view sv) { return write(as_bytes(sv)); }
 
 	result<std::byte*> reserve(size_t n) {
 		reserved_base_ = data_.size();
+		if (n > data_.max_size() - reserved_base_)
+			return std::unexpected(errc::buffer_too_small);
 		data_.resize(reserved_base_ + n);
 		return data_.data() + reserved_base_;
 	}
@@ -123,6 +133,8 @@ public:
 
 	result<std::byte*> reserve(size_t n) {
 		reserved_base_ = data_.size();
+		if (n > data_.max_size() - reserved_base_)
+			return std::unexpected(errc::buffer_too_small);
 		data_.resize(reserved_base_ + n);
 		return reinterpret_cast<std::byte*>(data_.data() + reserved_base_);
 	}
@@ -776,7 +788,8 @@ private:
 		return &vt;
 	}
 
-	alignas(std::max_align_t) std::byte storage_[SboSize]{};
+	static constexpr size_t storage_bytes = SboSize < sizeof(void*) ? sizeof(void*) : SboSize;
+	alignas(std::max_align_t) std::byte storage_[storage_bytes]{};
 	const vtable* vt_ = nullptr;
 };
 

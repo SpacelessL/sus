@@ -348,7 +348,7 @@ requires ByteWriter<std::remove_reference_t<W>>
 buffered_writer(W&&, size_t = 64ull << 10) -> buffered_writer<stored_stream_t<W>>;
 
 template<typename Fn>
-struct stage {
+struct adaptor {
 	Fn fn;
 
 	template<typename S>
@@ -363,29 +363,29 @@ struct stage {
 };
 
 template<typename Fn>
-[[nodiscard]] constexpr auto make_stage(Fn&& fn) {
-	return stage<std::decay_t<Fn>>{ std::forward<Fn>(fn) };
+[[nodiscard]] constexpr auto make_adaptor(Fn&& fn) {
+	return adaptor<std::decay_t<Fn>>{ std::forward<Fn>(fn) };
 }
 
 template<typename A, typename B>
-[[nodiscard]] constexpr auto operator | (stage<A> first, stage<B> second) {
-	return make_stage([a = std::move(first.fn), b = std::move(second.fn)](auto&& sink) mutable {
+[[nodiscard]] constexpr auto operator | (adaptor<A> first, adaptor<B> second) {
+	return make_adaptor([a = std::move(first.fn), b = std::move(second.fn)](auto&& sink) mutable {
 		return std::move(a)(std::move(b)(std::forward<decltype(sink)>(sink)));
 	});
 }
 
 template<typename Fn, ByteWriter W>
-[[nodiscard]] constexpr auto operator | (stage<Fn> st, W&& writer) {
-	return std::move(st.fn)(std::forward<W>(writer));
+[[nodiscard]] constexpr auto operator | (adaptor<Fn> a, W&& writer) {
+	return std::move(a.fn)(std::forward<W>(writer));
 }
 
 template<ByteReader R, typename Fn>
-[[nodiscard]] constexpr auto operator | (R&& reader, stage<Fn> st) {
-	return std::move(st.fn)(std::forward<R>(reader));
+[[nodiscard]] constexpr auto operator | (R&& reader, adaptor<Fn> a) {
+	return std::move(a.fn)(std::forward<R>(reader));
 }
 
 [[nodiscard]] inline auto buffered(size_t capacity = 64ull << 10) noexcept {
-	return make_stage([capacity](auto&& w) {
+	return make_adaptor([capacity](auto&& w) {
 		return buffered_writer<stored_stream_t<decltype(w)>>(std::forward<decltype(w)>(w), capacity);
 	});
 }

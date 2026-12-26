@@ -354,6 +354,30 @@ public:
 		return inner_.finish();
 	}
 
+	[[nodiscard]] bool valid() const noexcept {
+		if constexpr (requires { inner_.valid(); })
+			return inner_.valid();
+		else
+			return true;
+	}
+
+	[[nodiscard]] native_handle_t native_handle() const noexcept {
+		if constexpr (requires { inner_.native_handle(); })
+			return inner_.native_handle();
+		else
+			return invalid_handle;
+	}
+
+	void emergency_flush() noexcept {
+		if (pos_ > 0) {
+			if (auto h = native_handle(); platform::handle_valid(h))
+				(void)platform::write_all(h, reinterpret_cast<const char*>(buf_.data()), pos_);
+			pos_ = 0;
+		}
+		if constexpr (requires { inner_.emergency_flush(); })
+			inner_.emergency_flush();
+	}
+
 	[[nodiscard]] std::span<const std::byte> pending() const noexcept {
 		return { buf_.data(), pos_ };
 	}
@@ -488,6 +512,10 @@ template<typename Fn>
 	return adaptor<std::decay_t<Fn>>{ std::forward<Fn>(fn) };
 }
 
+[[nodiscard]] constexpr auto identity_adaptor() noexcept {
+	return make_adaptor([](auto&& s) -> decltype(auto) { return std::forward<decltype(s)>(s); });
+}
+
 template<typename A, typename B>
 [[nodiscard]] constexpr auto operator | (adaptor<A> first, adaptor<B> second) {
 	return make_adaptor([a = std::move(first.fn), b = std::move(second.fn)](auto&& sink) mutable {
@@ -611,6 +639,8 @@ struct writer_vtable {
 	status (*write)(void*, std::span<const std::byte>);
 	status (*flush)(void*);
 	status (*finish)(void*);
+	native_handle_t (*native_handle)(const void*) noexcept;
+	void (*emergency_flush)(void*) noexcept;
 };
 
 struct reader_vtable {
@@ -624,6 +654,16 @@ const writer_vtable* get_writer_vtable() noexcept {
 		.write = [](void* p, std::span<const std::byte> d) { return static_cast<W*>(p)->write(d); },
 		.flush = [](void* p) { return static_cast<W*>(p)->flush(); },
 		.finish = [](void* p) { return static_cast<W*>(p)->finish(); },
+		.native_handle = [](const void* p) noexcept -> native_handle_t {
+			if constexpr (requires(const W& w) { { w.native_handle() } -> std::convertible_to<native_handle_t>; })
+				return static_cast<const W*>(p)->native_handle();
+			else
+				return invalid_handle;
+		},
+		.emergency_flush = [](void* p) noexcept {
+			if constexpr (requires(W& w) { w.emergency_flush(); })
+				static_cast<W*>(p)->emergency_flush();
+		},
 	};
 	return &vt;
 }
@@ -697,6 +737,7 @@ public:
 	[[nodiscard]] bool has_value() const noexcept { return vt_ != nullptr; }
 	[[nodiscard]] const Ops& ops() const noexcept { return vt_->ops; }
 	[[nodiscard]] void* ptr() noexcept { return vt_ ? vt_->ptr(storage_) : nullptr; }
+	[[nodiscard]] const void* ptr() const noexcept { return vt_ ? vt_->ptr(const_cast<std::byte*>(storage_)) : nullptr; }
 
 private:
 	template<typename U>
@@ -752,6 +793,8 @@ public:
 	status write(std::string_view sv) { return write(as_bytes(sv)); }
 	status flush() { return vt_->flush(obj_); }
 	status finish() { return vt_->finish(obj_); }
+	[[nodiscard]] native_handle_t native_handle() const noexcept { return vt_->native_handle(obj_); }
+	void emergency_flush() noexcept { vt_->emergency_flush(obj_); }
 
 private:
 	void* obj_;
@@ -803,6 +846,15 @@ public:
 	status finish() {
 		if (!storage_.has_value()) return std::unexpected(errc::invalid_state);
 		return storage_.ops().finish(storage_.ptr());
+	}
+
+	[[nodiscard]] native_handle_t native_handle() const noexcept {
+		return storage_.has_value() ? storage_.ops().native_handle(storage_.ptr()) : invalid_handle;
+	}
+
+	void emergency_flush() noexcept {
+		if (storage_.has_value())
+			storage_.ops().emergency_flush(storage_.ptr());
 	}
 
 private:

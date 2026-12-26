@@ -35,6 +35,21 @@ struct text_tag {
 
 using any_format = std::variant<binary_tag, json_tag, text_tag>;
 
+namespace detail {
+
+template<typename T>
+concept FormatTag = std::is_same_v<T, binary_tag>
+	|| std::is_same_v<T, json_tag>
+	|| std::is_same_v<T, text_tag>
+	|| std::is_same_v<T, any_format>;
+
+template<typename T>
+concept ReadFormatTag = std::is_same_v<T, binary_tag>
+	|| std::is_same_v<T, json_tag>
+	|| std::is_same_v<T, any_format>;
+
+}
+
 struct to_file_tag {
 	std::filesystem::path path;
 };
@@ -52,26 +67,32 @@ struct read_tag {};
 template<typename... Ts>
 [[nodiscard]] inline read_tag<Ts...> read() noexcept { return {}; }
 
-template<typename FormatTag, typename Transform, typename... Ts>
+template<typename FormatTag, typename Adaptor, typename... Ts>
 struct write_pipeline {
 	std::tuple<const Ts&...> values;
 	FormatTag format;
-	Transform transform;
+	Adaptor adaptor;
+
+	template<typename Fn>
+	[[nodiscard]] auto operator | (io::adaptor<Fn> next) && {
+		auto composed = std::move(adaptor) | std::move(next);
+		return write_pipeline<FormatTag, decltype(composed), Ts...>{
+			values, format, std::move(composed)
+		};
+	}
 
 	template<typename NextTransform>
 	requires (!io::ByteWriter<NextTransform>)
 	[[nodiscard]] auto operator | (NextTransform next) && {
-		auto composed = [prev = std::move(transform), cur = std::move(next)](auto&& w) mutable {
-			return std::move(prev)(std::move(cur)(std::forward<decltype(w)>(w)));
-		};
+		auto composed = std::move(adaptor) | io::make_adaptor(std::move(next));
 		return write_pipeline<FormatTag, decltype(composed), Ts...>{
 			values, format, std::move(composed)
 		};
 	}
 
 	template<io::ByteWriter W>
-	[[nodiscard]] result<> run(W& sink) && {
-		auto&& writer = std::move(transform)(sink);
+	[[nodiscard]] result<> run(W&& sink) && {
+		auto&& writer = std::move(adaptor)(std::forward<W>(sink));
 		auto write_with = [&](const auto& fmt) -> result<> {
 			using F = std::remove_cvref_t<decltype(fmt)>;
 			if constexpr (std::is_same_v<F, binary_tag>) {
@@ -109,8 +130,8 @@ struct write_pipeline {
 	}
 
 	template<io::ByteWriter W>
-	[[nodiscard]] result<> operator | (W& sink) && {
-		return std::move(*this).run(sink);
+	[[nodiscard]] result<> operator | (W&& sink) && {
+		return std::move(*this).run(std::forward<W>(sink));
 	}
 
 	[[nodiscard]] result<> operator | (to_file_tag tag) && {
@@ -140,12 +161,11 @@ template<typename... Ts>
 struct write_source {
 	std::tuple<const Ts&...> values;
 
-	template<typename FormatTag>
-	requires (std::is_same_v<FormatTag, binary_tag> || std::is_same_v<FormatTag, json_tag> || std::is_same_v<FormatTag, text_tag> || std::is_same_v<FormatTag, any_format>)
+	template<detail::FormatTag FormatTag>
 	[[nodiscard]] auto operator | (FormatTag fmt) && {
-		auto identity = [](auto&& w) -> decltype(auto) { return std::forward<decltype(w)>(w); };
-		return write_pipeline<FormatTag, decltype(identity), Ts...>{
-			values, fmt, std::move(identity)
+		auto id = io::identity_adaptor();
+		return write_pipeline<FormatTag, decltype(id), Ts...>{
+			values, fmt, std::move(id)
 		};
 	}
 };
@@ -179,23 +199,27 @@ struct read_format_pipeline {
 	}
 };
 
-template<typename Reader>
-struct read_source {
-	Reader reader;
+template<io::ByteReader R, detail::ReadFormatTag FormatTag>
+[[nodiscard]] auto operator | (R&& reader, FormatTag fmt) {
+	return read_format_pipeline<io::stored_stream_t<R>, FormatTag>{ std::forward<R>(reader), fmt };
+}
 
-	template<typename FormatTag>
-	requires (std::is_same_v<FormatTag, binary_tag> || std::is_same_v<FormatTag, json_tag> || std::is_same_v<FormatTag, any_format>)
-	[[nodiscard]] auto operator | (FormatTag fmt) && {
-		return read_format_pipeline<Reader, FormatTag>{ std::move(reader), fmt };
-	}
+[[nodiscard]] inline auto from_file(const std::filesystem::path& path) {
+	return io::buffered_reader(io::file_reader(path));
+}
 
-	template<typename Transform>
-	requires (!std::is_same_v<Transform, binary_tag> && !std::is_same_v<Transform, json_tag> && !std::is_same_v<Transform, any_format>)
-	[[nodiscard]] auto operator | (Transform transform) && {
-		auto next = std::move(transform)(std::move(reader));
-		return read_source<decltype(next)>{ std::move(next) };
-	}
-};
+[[nodiscard]] inline auto from_buffer(std::span<const std::byte> data) noexcept {
+	return io::span_reader(data);
+}
+
+[[nodiscard]] inline auto from_string(std::string_view sv) noexcept {
+	return io::span_reader(sv);
+}
+
+template<io::ByteReader R>
+[[nodiscard]] decltype(auto) from_reader(R&& reader) noexcept {
+	return std::forward<R>(reader);
+}
 
 class any_serializer {
 public:
@@ -272,22 +296,5 @@ private:
 	any_format format_{ binary_tag{} };
 	io::any_reader reader_;
 };
-
-[[nodiscard]] inline auto from_file(const std::filesystem::path& path) {
-	return read_source<io::buffered_reader<io::file_reader>>{ io::buffered_reader(io::file_reader(path)) };
-}
-
-[[nodiscard]] inline auto from_buffer(std::span<const std::byte> data) noexcept {
-	return read_source<io::span_reader>{ io::span_reader(data) };
-}
-
-[[nodiscard]] inline auto from_string(std::string_view sv) noexcept {
-	return read_source<io::span_reader>{ io::span_reader(sv) };
-}
-
-template<io::ByteReader R>
-[[nodiscard]] auto from_reader(R&& reader) {
-	return read_source<std::decay_t<R>>{ std::forward<R>(reader) };
-}
 
 }

@@ -301,14 +301,19 @@ struct std::formatter<spaceless::log_record> {
 
 namespace spaceless {
 
+namespace detail {
+void publish_emergency_handle(io::native_handle_t& tracked, io::native_handle_t current) noexcept;
+void unpublish_emergency_handle(io::native_handle_t& tracked) noexcept;
+}
+
 template<typename Pred>
-struct log_filter_stage {
+struct log_filter_adaptor {
 	Pred pred;
 };
 
 template<typename Pred>
 [[nodiscard]] auto log_filter(Pred pred) {
-	return log_filter_stage<Pred>{ std::move(pred) };
+	return log_filter_adaptor<Pred>{ std::move(pred) };
 }
 
 [[nodiscard]] inline auto log_level_filter(log_level min_level) {
@@ -316,42 +321,52 @@ template<typename Pred>
 }
 
 template<typename Fmt>
-struct log_format_stage {
+struct log_format_adaptor {
 	Fmt fmt;
 };
 
 template<typename Fmt>
 [[nodiscard]] auto log_format(Fmt fmt) {
-	return log_format_stage<Fmt>{ std::move(fmt) };
+	return log_format_adaptor<Fmt>{ std::move(fmt) };
 }
 
 [[nodiscard]] inline auto log_format_plain() {
-	return log_format([](const log_record& r) { return std::format("{}\n", r); });
+	return log_format([](const log_record& r, std::string& out) { std::format_to(std::back_inserter(out), "{}\n", r); });
 }
 
 [[nodiscard]] inline auto log_format_color() {
-	return log_format([](const log_record& r) { return std::format("{:c}\n", r); });
+	return log_format([](const log_record& r, std::string& out) { std::format_to(std::back_inserter(out), "{:c}\n", r); });
 }
 
 [[nodiscard]] inline auto log_format_single_line() {
-	return log_format([](const log_record& r) { return std::format("{:f}\n", r); });
+	return log_format([](const log_record& r, std::string& out) { std::format_to(std::back_inserter(out), "{:f}\n", r); });
 }
 
-template<typename Filter, typename Formatter, typename Writer>
-class pipeline_logger : public logger {
+template<typename Filter, typename Formatter>
+class writer_logger : public logger {
 public:
-	pipeline_logger(Filter filter, Formatter formatter, Writer&& writer)
-		: filter_(std::move(filter)), formatter_(std::move(formatter)), writer_(std::forward<Writer>(writer)) {}
+	writer_logger(Filter filter, Formatter formatter, io::any_writer writer)
+		: filter_(std::move(filter)), formatter_(std::move(formatter)), writer_(std::move(writer)) {
+		buf_.reserve(4096);
+		detail::publish_emergency_handle(last_handle_, writer_.native_handle());
+	}
 
-	~pipeline_logger() override {
+	~writer_logger() override {
 		(void)writer_.finish();
+		detail::unpublish_emergency_handle(last_handle_);
 	}
 
 	void log(const log_record& record) noexcept override {
 		try {
 			if (!filter_(record)) return;
-			auto s = formatter_(record);
-			if (auto r = writer_.write(io::as_bytes(s)); !r)
+			buf_.clear();
+			if constexpr (std::invocable<Formatter&, const log_record&, std::string&>)
+				formatter_(record, buf_);
+			else
+				buf_ = formatter_(record);
+			auto r = writer_.write(io::as_bytes(buf_));
+			detail::publish_emergency_handle(last_handle_, writer_.native_handle());
+			if (!r)
 				io::raw_write_stderr(record.message.data(), record.message.size());
 		}
 		catch (...) {
@@ -361,50 +376,69 @@ public:
 
 	void flush() noexcept override {
 		(void)writer_.flush();
+		detail::publish_emergency_handle(last_handle_, writer_.native_handle());
+	}
+
+	void emergency_flush() noexcept override {
+		writer_.emergency_flush();
 	}
 
 private:
 	Filter filter_;
 	Formatter formatter_;
-	Writer writer_;
+	io::any_writer writer_;
+	std::string buf_;
+	io::native_handle_t last_handle_ = io::invalid_handle;
 };
 
-template<typename Filter, typename Formatter, typename Transform>
+template<typename Filter, typename Formatter, typename Adaptor>
 struct log_pipeline {
 	Filter filter;
 	Formatter formatter;
-	Transform transform;
+	Adaptor adaptor;
 
 	template<typename Pred>
-	[[nodiscard]] auto operator | (log_filter_stage<Pred> stage) && {
+	[[nodiscard]] auto operator | (log_filter_adaptor<Pred> stage) && {
 		auto next_filter = [prev = std::move(filter), cur = std::move(stage.pred)](const log_record& r) {
 			return prev(r) && cur(r);
 		};
-		return log_pipeline<decltype(next_filter), Formatter, Transform>{
-			std::move(next_filter), std::move(formatter), std::move(transform)
+		return log_pipeline<decltype(next_filter), Formatter, Adaptor>{
+			std::move(next_filter), std::move(formatter), std::move(adaptor)
 		};
 	}
 
 	template<typename Fmt>
-	[[nodiscard]] auto operator | (log_format_stage<Fmt> stage) && {
-		return log_pipeline<Filter, Fmt, Transform>{
-			std::move(filter), std::move(stage.fmt), std::move(transform)
+	[[nodiscard]] auto operator | (log_format_adaptor<Fmt> stage) && {
+		return log_pipeline<Filter, Fmt, Adaptor>{
+			std::move(filter), std::move(stage.fmt), std::move(adaptor)
+		};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] auto operator | (io::adaptor<Fn> next) && {
+		auto composed = std::move(adaptor) | std::move(next);
+		return log_pipeline<Filter, Formatter, decltype(composed)>{
+			std::move(filter), std::move(formatter), std::move(composed)
 		};
 	}
 
 	template<io::ByteWriter Writer>
 	[[nodiscard]] std::unique_ptr<logger> operator | (Writer&& writer) && {
-		auto&& composed = std::move(transform)(std::forward<Writer>(writer));
-		return std::make_unique<pipeline_logger<Filter, Formatter, io::stored_stream_t<decltype(composed)>>>(
-			std::move(filter), std::move(formatter), std::forward<decltype(composed)>(composed));
+		auto&& composed = std::move(adaptor)(std::forward<Writer>(writer));
+		io::any_writer erased = [&]() -> io::any_writer {
+			if constexpr (std::is_lvalue_reference_v<decltype(composed)>)
+				return io::writer_ref(composed);
+			else
+				return std::move(composed);
+		}();
+		return std::make_unique<writer_logger<Filter, Formatter>>(
+			std::move(filter), std::move(formatter), std::move(erased));
 	}
 
 	template<typename NextTransform>
 	requires (!io::ByteWriter<NextTransform>)
 	[[nodiscard]] auto operator | (NextTransform next) && {
-		auto composed = [prev = std::move(transform), cur = std::move(next)](auto&& w) mutable {
-			return std::move(prev)(std::move(cur)(std::forward<decltype(w)>(w)));
-		};
+		auto composed = std::move(adaptor) | io::make_adaptor(std::move(next));
 		return log_pipeline<Filter, Formatter, decltype(composed)>{
 			std::move(filter), std::move(formatter), std::move(composed)
 		};
@@ -413,10 +447,10 @@ struct log_pipeline {
 
 [[nodiscard]] inline auto log_sink() {
 	auto default_filter = [](const log_record&) noexcept { return true; };
-	auto default_formatter = [](const log_record& r) { return std::format("{:f}\n", r); };
-	auto identity = [](auto&& w) -> decltype(auto) { return std::forward<decltype(w)>(w); };
-	return log_pipeline<decltype(default_filter), decltype(default_formatter), decltype(identity)>{
-		std::move(default_filter), std::move(default_formatter), std::move(identity)
+	auto default_formatter = [](const log_record& r, std::string& out) { std::format_to(std::back_inserter(out), "{:f}\n", r); };
+	auto id = io::identity_adaptor();
+	return log_pipeline<decltype(default_filter), decltype(default_formatter), decltype(id)>{
+		std::move(default_filter), std::move(default_formatter), std::move(id)
 	};
 }
 

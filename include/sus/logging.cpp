@@ -252,66 +252,6 @@ private:
 	std::string buf_;
 };
 
-class file_logger : public logger {
-public:
-	static constexpr size_t kBatchBytes = 64ull << 10;
-
-	explicit file_logger(std::filesystem::path filename) : writer_(std::move(filename)) {
-		buf_.reserve(kBatchBytes + 4096);
-		publish_handle();
-	}
-
-	~file_logger() override {
-		flush_buffer();
-		auto cur = writer_.native_handle();
-		if (cur != io::invalid_handle)
-			g_emergency_file.compare_exchange_strong(cur, io::invalid_handle, std::memory_order_acq_rel);
-	}
-
-	bool valid() const noexcept { return writer_.valid(); }
-
-	void log(const log_record& record) noexcept override {
-		try {
-			std::format_to(std::back_inserter(buf_), "{:f}\n", record);
-			if (buf_.size() >= kBatchBytes) {
-				if (!flush_buffer())
-					exception_fallback("file_logger", "io_error", "write failed", record);
-			}
-		}
-		SUS_LOGGER_CATCH_EXCEPTIONS("file_logger")
-	}
-
-	void flush() noexcept override {
-		(void)flush_buffer();
-		(void)writer_.flush();
-	}
-
-	void emergency_flush() noexcept override {
-		if (!buf_.empty()) {
-			auto h = writer_.native_handle();
-			if (platform::handle_valid(h))
-				(void)platform::write_all(h, buf_.data(), buf_.size());
-			buf_.clear();
-		}
-	}
-
-private:
-	bool flush_buffer() noexcept {
-		if (buf_.empty()) return true;
-		auto r = writer_.write(io::as_bytes(buf_));
-		buf_.clear();
-		publish_handle();
-		return r.has_value();
-	}
-
-	void publish_handle() noexcept {
-		g_emergency_file.store(writer_.native_handle(), std::memory_order_release);
-	}
-
-	io::rotating_file_writer writer_;
-	std::string buf_;
-};
-
 void logging::init(std::string_view program, init_option option) {
 	if (contains_all(option.flags, init_option::flag::use_default_console_logger))
 		register_logger(std::make_unique<terminal_logger>());
@@ -320,11 +260,11 @@ void logging::init(std::string_view program, init_option option) {
 		auto now = system_clock::now();
 		auto ms = duration_cast<milliseconds>(now - floor<seconds>(now)).count();
 		auto filename = std::format("{}_{}.{:03}", program, format_local_time(now), ms);
-		auto fl = std::make_unique<file_logger>(filename);
-		if (!fl->valid())
+		auto w = io::buffered(64ull << 10) | io::rotating_file_writer(filename);
+		if (!w.valid())
 			LOG(error)("Create file logger {} failed.", filename);
 		else
-			register_logger(std::move(fl));
+			register_logger(log_sink() | log_format_single_line() | std::move(w));
 	}
 	set_level(option.level);
 }
@@ -358,6 +298,30 @@ void logging::flush() noexcept {
 }
 
 namespace detail {
+void publish_emergency_handle(io::native_handle_t& tracked, io::native_handle_t current) noexcept {
+	if (tracked == current) return;
+	if (!platform::handle_valid(tracked)) {
+		if (platform::handle_valid(current)) {
+			auto expected = io::invalid_handle;
+			(void)g_emergency_file.compare_exchange_strong(expected, current, std::memory_order_acq_rel);
+			tracked = current;
+		}
+	}
+	else {
+		auto expected = tracked;
+		(void)g_emergency_file.compare_exchange_strong(expected, current, std::memory_order_acq_rel);
+		tracked = current;
+	}
+}
+
+void unpublish_emergency_handle(io::native_handle_t& tracked) noexcept {
+	if (platform::handle_valid(tracked)) {
+		auto expected = tracked;
+		(void)g_emergency_file.compare_exchange_strong(expected, io::invalid_handle, std::memory_order_acq_rel);
+		tracked = io::invalid_handle;
+	}
+}
+
 platform::native_handle_t emergency_file_handle() noexcept {
 	return g_emergency_file.load(std::memory_order_acquire);
 }

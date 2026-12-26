@@ -21,6 +21,19 @@ struct rate_limit_result {
 class rate_limited_counter {
 public:
 	using result = rate_limit_result<int64_t>;
+
+	rate_limited_counter() noexcept = default;
+	rate_limited_counter(const rate_limited_counter&) = delete;
+	rate_limited_counter& operator = (const rate_limited_counter&) = delete;
+	rate_limited_counter(rate_limited_counter&& rhs) noexcept
+		: n_(rhs.n_.load(std::memory_order_relaxed))
+		, last_(rhs.last_.load(std::memory_order_relaxed)) {}
+	rate_limited_counter& operator = (rate_limited_counter&& rhs) noexcept {
+		n_.store(rhs.n_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		last_.store(rhs.last_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		return *this;
+	}
+
 	[[nodiscard]] std::optional<result> update(int64_t cur, int64_t interval) noexcept {
 		int64_t last = last_.load(std::memory_order_acquire);
 

@@ -14,16 +14,20 @@
 namespace spaceless::platform {
 
 bool is_stdout_tty() noexcept {
-	return ::_isatty(::_fileno(stdout)) != 0;
-}
-
-bool enable_virtual_terminal() noexcept {
 	HANDLE h = ::GetStdHandle(STD_OUTPUT_HANDLE);
 	if (h == INVALID_HANDLE_VALUE || h == nullptr) return false;
 	DWORD mode = 0;
-	if (!::GetConsoleMode(h, &mode)) return false;
-	(void)::SetConsoleOutputCP(CP_UTF8);
-	return ::SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+	return ::GetConsoleMode(h, &mode) != 0;
+}
+
+console_caps query_console_caps() noexcept {
+	HANDLE h = ::GetStdHandle(STD_OUTPUT_HANDLE);
+	if (h == INVALID_HANDLE_VALUE || h == nullptr) return {};
+	DWORD mode = 0;
+	if (!::GetConsoleMode(h, &mode)) return {};
+	bool vt = ::SetConsoleMode(h, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+	bool utf8 = (::GetConsoleOutputCP() == CP_UTF8) || (::SetConsoleOutputCP(CP_UTF8) != 0);
+	return { true, vt, utf8 };
 }
 
 int stdout_width() noexcept {
@@ -31,6 +35,13 @@ int stdout_width() noexcept {
 	if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
 		return static_cast<int>(csbi.srWindow.Right - csbi.srWindow.Left + 1);
 	return 80;
+}
+
+int stdout_height() noexcept {
+	CONSOLE_SCREEN_BUFFER_INFO csbi{};
+	if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
+		return static_cast<int>(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+	return 24;
 }
 
 std::optional<std::string> get_env(std::string_view name) {

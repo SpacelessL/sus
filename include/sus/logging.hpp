@@ -89,6 +89,7 @@ public:
 	static void register_sync_logger(std::unique_ptr<logger> lg);
 	static void log(log_record record) noexcept;
 	static void flush() noexcept;
+	static void ensure_worker_started();
 	static void emergency_flush() noexcept;
 	static void emergency_write(std::string_view message) noexcept;
 };
@@ -343,7 +344,15 @@ template<typename Fmt>
 }
 
 [[nodiscard]] inline auto log_format_single_line() {
-	return log_format([](const log_record& r, std::string& out) { std::format_to(std::back_inserter(out), "{:f}\n", r); });
+	return log_format([](const log_record& r, std::string& out) {
+		if (r.message.find('\033') == std::string::npos)
+			std::format_to(std::back_inserter(out), "{:f}\n", r);
+		else {
+			log_record clean = r;
+			clean.message = console::strip_ansi(r.message);
+			std::format_to(std::back_inserter(out), "{:f}\n", clean);
+		}
+	});
 }
 
 template<typename Filter, typename Formatter>

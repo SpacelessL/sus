@@ -38,6 +38,8 @@ std::string format_duration(std::chrono::duration<double> d, int num_units, bool
 			return std::format("{:.0f}ms", s * 1000.0);
 		if (s < 60.0)
 			return std::format("{:.1f}s", s);
+		if (s >= 86400.0 * 365.25 * 1e6)
+			return std::format("{:.2e}s", s);
 		auto total_s = static_cast<int64_t>(s);
 		int64_t days_v = total_s / 86400;
 		int64_t hrs = (total_s % 86400) / 3600;

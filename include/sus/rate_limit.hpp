@@ -86,7 +86,15 @@ public:
 		return update(std::chrono::duration_cast<std::chrono::duration<double>>(d).count());
 	}
 	[[nodiscard]] std::optional<result> update(std::chrono::duration<double> interval) noexcept {
-		if (auto res = counter_.update(current().time_since_epoch().count(), std::chrono::duration_cast<typename clock::duration>(interval).count()); res)
+		using rep_t = typename clock::duration::rep;
+		constexpr double max_sec = std::chrono::duration<double>(clock::duration::max()).count() * 0.5;
+		double sec = interval.count();
+		int64_t ticks = 0;
+		if (std::isnan(sec) || sec <= 0.0) ticks = 0;
+		else if (!std::isfinite(sec) || sec >= max_sec) ticks = static_cast<int64_t>(std::numeric_limits<rep_t>::max() / 2);
+		else ticks = static_cast<int64_t>(std::chrono::duration_cast<typename clock::duration>(interval).count());
+
+		if (auto res = counter_.update(current().time_since_epoch().count(), ticks); res)
 			return result{ .index = res->index
 				, .last = typename clock::time_point(typename clock::duration(res->last))
 				, .cur = typename clock::time_point(typename clock::duration(res->cur)) };

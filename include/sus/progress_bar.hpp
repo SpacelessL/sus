@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -59,8 +61,6 @@ struct progress_theme {
 	console::style empty_style = console::style{}.fg(console::color::bright_black);
 	console::style percent_style = console::style{}.bold();
 	console::style meta_style = console::style{}.dim();
-	console::style ok_style = console::style{}.fg(console::color::green).bold();
-	console::style fail_style = console::style{}.fg(console::color::bright_red).bold();
 };
 
 using progress_renderer = std::function<void(const progress_snapshot& snap, int width, size_t tick, std::vector<std::string>& out)>;
@@ -142,7 +142,8 @@ public:
 
 protected:
 	virtual void on_state_change(progress_state) {}
-	void update_speed_sample(double v, double dt);
+	double exchange_value(double x);
+	void sample_speed(double v, int64_t cur_ns, bool force) const noexcept;
 	void transition_terminal(progress_state target, std::string message);
 
 private:
@@ -163,8 +164,8 @@ private:
 	std::optional<stop_watch<>::duration> final_elapsed_;
 	std::vector<std::weak_ptr<progress_bar>> children_;
 
-	std::atomic<double> last_value_ = 0.0, speed_ = 0.0;
-	std::atomic<int64_t> last_sample_ns_ = 0;
+	mutable std::atomic<double> last_value_ = 0.0, speed_ = 0.0;
+	mutable std::atomic<int64_t> last_sample_ns_ = 0;
 	time_rate_limited_counter<> counter_;
 	const double interval_;
 };
@@ -199,6 +200,7 @@ public:
 	const progress_bar& operator * () const noexcept { return *p_; }
 	progress_bar& operator * () noexcept { return *p_; }
 	[[nodiscard]] const std::shared_ptr<progress_bar>& shared() const noexcept { return p_; }
+	[[nodiscard]] explicit operator bool () const noexcept { return static_cast<bool>(p_); }
 
 private:
 	std::shared_ptr<progress_bar> p_;
@@ -211,16 +213,16 @@ private:
 
 class progress_group {
 public:
-	explicit progress_group(progress_option defaults = {}, std::source_location loc = std::source_location::current());
+	explicit progress_group(progress_option defaults = {});
 	~progress_group();
 
 	progress_group(const progress_group&) = delete;
 	progress_group& operator = (const progress_group&) = delete;
 
-	[[nodiscard]] progress_ptr add(std::string prefix, double total, progress_option opt = {}
-		, std::source_location loc = std::source_location::current());
-	[[nodiscard]] progress_ptr add_spinner(std::string prefix, progress_option opt = {}
-		, std::source_location loc = std::source_location::current());
+	[[nodiscard]] progress_ptr add(std::string prefix, double total, std::source_location loc = std::source_location::current());
+	[[nodiscard]] progress_ptr add(std::string prefix, double total, progress_option opt, std::source_location loc = std::source_location::current());
+	[[nodiscard]] progress_ptr add_spinner(std::string prefix, std::source_location loc = std::source_location::current());
+	[[nodiscard]] progress_ptr add_spinner(std::string prefix, progress_option opt, std::source_location loc = std::source_location::current());
 	void finish_all();
 
 private:
@@ -228,6 +230,13 @@ private:
 	std::shared_ptr<state_t> state_;
 	console::live_slot slot_;
 };
+
+namespace detail {
+template<typename T>
+inline constexpr bool is_initializer_list_v = false;
+template<typename T>
+inline constexpr bool is_initializer_list_v<std::initializer_list<T>> = true;
+}
 
 template<std::ranges::input_range R>
 class progress_range_view {
@@ -238,7 +247,9 @@ public:
 
 	struct iterator {
 		iter_t it;
+		sent_t end;
 		progress_bar* bar = nullptr;
+		bool* exhausted = nullptr;
 
 		using difference_type = std::iter_difference_t<iter_t>;
 		using value_type = std::iter_value_t<iter_t>;
@@ -247,35 +258,79 @@ public:
 		iterator& operator ++ () {
 			++it;
 			if (bar) bar->add(1.0);
+			if (it == end && exhausted) *exhausted = true;
 			return *this;
 		}
 		void operator ++ (int) { ++(*this); }
-		bool operator == (const sent_t& s) const { return it == s; }
+		bool operator == (const sent_t& s) const {
+			if (it == s) {
+				if (exhausted) *exhausted = true;
+				return true;
+			}
+			return false;
+		}
 		bool operator == (const iterator& rhs) const requires std::equality_comparable<iter_t> { return it == rhs.it; }
 	};
 
 	progress_range_view(R&& range, progress_ptr bar)
-		: range_(std::forward<R>(range)), bar_(std::move(bar)) {}
+		: range_(std::forward<R>(range)), bar_(std::move(bar)), active_(true) {}
 
 	~progress_range_view() {
-		if (!bar_->done()) bar_->finish();
+		finalize();
 	}
 
 	progress_range_view(const progress_range_view&) = delete;
 	progress_range_view& operator = (const progress_range_view&) = delete;
-	progress_range_view(progress_range_view&&) noexcept = default;
-	progress_range_view& operator = (progress_range_view&&) noexcept = default;
 
-	[[nodiscard]] iterator begin() { return { std::ranges::begin(range_), bar_.shared().get() }; }
+	progress_range_view(progress_range_view&& rhs) noexcept(std::is_nothrow_move_constructible_v<stored_t>)
+		: range_(std::forward<stored_t>(rhs.range_))
+		, bar_(std::move(rhs.bar_))
+		, active_(std::exchange(rhs.active_, false))
+		, exhausted_(std::exchange(rhs.exhausted_, false)) {}
+
+	progress_range_view& operator = (progress_range_view&& rhs) noexcept(std::is_nothrow_move_assignable_v<stored_t>)
+		requires (!std::is_lvalue_reference_v<R>) {
+		if (this != &rhs) {
+			finalize();
+			range_ = std::move(rhs.range_);
+			bar_ = std::move(rhs.bar_);
+			active_ = std::exchange(rhs.active_, false);
+			exhausted_ = std::exchange(rhs.exhausted_, false);
+		}
+		return *this;
+	}
+
+	[[nodiscard]] iterator begin() {
+		auto it = std::ranges::begin(range_);
+		auto end = std::ranges::end(range_);
+		if (it == end) exhausted_ = true;
+		return { std::move(it), std::move(end), bar_.shared().get(), &exhausted_ };
+	}
 	[[nodiscard]] sent_t end() { return std::ranges::end(range_); }
-	[[nodiscard]] progress_ptr& bar() noexcept { return bar_; }
+	[[nodiscard]] const progress_ptr& bar() const noexcept { return bar_; }
 
 private:
+	void finalize() noexcept {
+		if (!std::exchange(active_, false)) return;
+		auto sp = bar_.shared();
+		if (!sp || sp->done()) return;
+		try {
+			if (exhausted_ && std::uncaught_exceptions() == 0)
+				sp->finish();
+			else
+				sp->cancel();
+		}
+		catch (...) {}
+	}
+
 	stored_t range_;
 	progress_ptr bar_;
+	bool active_ = false;
+	bool exhausted_ = false;
 };
 
 template<std::ranges::input_range R>
+requires (std::is_lvalue_reference_v<R> || !detail::is_initializer_list_v<std::remove_cvref_t<R>>)
 [[nodiscard]] auto progress_range(R&& range, std::string prefix = "progress", progress_option opt = {}
 	, std::source_location loc = std::source_location::current()) {
 	progress_ptr bar = [&] {

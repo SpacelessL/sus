@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -8,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,7 @@ struct init_option {
 	mode live = mode::auto_detect;
 	bool synchronized_output = true;
 	int width_override = 0;
+	int height_override = 0;
 };
 
 void init(init_option opt = {}) noexcept;
@@ -39,7 +42,9 @@ void set_options(init_option opt) noexcept;
 [[nodiscard]] bool color_enabled() noexcept;
 [[nodiscard]] bool unicode_enabled() noexcept;
 [[nodiscard]] bool live_enabled() noexcept;
+[[nodiscard]] bool live_suspended() noexcept;
 [[nodiscard]] int width() noexcept;
+[[nodiscard]] int height() noexcept;
 
 struct color {
 	enum class kind : uint8_t { none, basic, ansi256, rgb };
@@ -135,6 +140,11 @@ inline constexpr std::string_view reset_sgr = "\033[0m";
 
 inline void append_styled(std::string& out, std::string_view text, const style& st, mode color_override = mode::auto_detect) {
 	if (text.empty()) return;
+	std::string owned;
+	if (!out.empty() && text.data() >= out.data() && text.data() < out.data() + out.size()) {
+		owned.assign(text);
+		text = owned;
+	}
 	if (st.empty() || !resolve_color(color_override)) {
 		out.append(text);
 		return;
@@ -144,26 +154,25 @@ inline void append_styled(std::string& out, std::string_view text, const style& 
 	out.append(reset_sgr);
 }
 
-template<typename T>
+template<typename Stored>
 struct styled_value {
-	const T& value;
-	style st;
-	mode color_override = mode::auto_detect;
-};
-
-template<>
-struct styled_value<std::string_view> {
-	std::string_view value;
+	Stored value;
 	style st;
 	mode color_override = mode::auto_detect;
 };
 
 template<typename T>
-[[nodiscard]] constexpr auto styled(const T& v, style st, mode color_override = mode::auto_detect) noexcept {
-	if constexpr (std::is_convertible_v<const T&, std::string_view>)
+[[nodiscard]] constexpr auto styled(T&& v, style st, mode color_override = mode::auto_detect) {
+	using Raw = std::remove_cvref_t<T>;
+	if constexpr (std::is_same_v<Raw, const char*> || std::is_same_v<Raw, char*> || std::is_same_v<Raw, std::string_view>)
 		return styled_value<std::string_view>{ std::string_view(v), st, color_override };
+	else if constexpr (std::is_lvalue_reference_v<T> && std::is_array_v<std::remove_reference_t<T>>
+		&& std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>)
+		return styled_value<std::string_view>{ std::string_view(v), st, color_override };
+	else if constexpr (std::is_lvalue_reference_v<T>)
+		return styled_value<const Raw&>{ v, st, color_override };
 	else
-		return styled_value<T>{ v, st, color_override };
+		return styled_value<Raw>{ std::forward<T>(v), st, color_override };
 }
 
 [[nodiscard]] size_t visible_width(std::string_view s) noexcept;
@@ -180,16 +189,16 @@ public:
 	live_slot(const live_slot&) = delete;
 	live_slot& operator = (const live_slot&) = delete;
 
-	live_slot(live_slot&& rhs) noexcept : id_(std::exchange(rhs.id_, 0)) {}
+	live_slot(live_slot&& rhs) noexcept : id_(rhs.id_.exchange(0, std::memory_order_acq_rel)) {}
 	live_slot& operator = (live_slot&& rhs) noexcept {
 		if (this != &rhs) {
 			close(false);
-			id_ = std::exchange(rhs.id_, 0);
+			id_.store(rhs.id_.exchange(0, std::memory_order_acq_rel), std::memory_order_release);
 		}
 		return *this;
 	}
 
-	[[nodiscard]] bool active() const noexcept { return id_ != 0; }
+	[[nodiscard]] bool active() const noexcept { return id_.load(std::memory_order_acquire) != 0; }
 	[[nodiscard]] explicit operator bool () const noexcept { return active(); }
 
 	void set_renderer(live_render_fn fn);
@@ -201,51 +210,50 @@ public:
 private:
 	friend live_slot create_live_slot(live_render_fn renderer);
 	explicit live_slot(uint64_t id) noexcept : id_(id) {}
-	uint64_t id_ = 0;
+	std::atomic_uint64_t id_{ 0 };
 };
 
 [[nodiscard]] live_slot create_live_slot(live_render_fn renderer = {});
 [[nodiscard]] bool has_live_slots() noexcept;
 void refresh_live() noexcept;
 void suspend_live() noexcept;
-void write_output(std::string_view text) noexcept;
-void flush_output() noexcept;
+void resume_live() noexcept;
+void emergency_suspend_live() noexcept;
+[[nodiscard]] io::status write_output(std::string_view text) noexcept;
+[[nodiscard]] io::status flush_output() noexcept;
 
 class stdout_writer {
 public:
 	io::status write(std::span<const std::byte> bytes) noexcept {
-		write_output({ reinterpret_cast<const char*>(bytes.data()), bytes.size() });
-		return {};
+		return write_output({ reinterpret_cast<const char*>(bytes.data()), bytes.size() });
 	}
 	io::status write(std::string_view sv) noexcept {
-		write_output(sv);
-		return {};
+		return write_output(sv);
 	}
 	io::status flush() noexcept {
-		flush_output();
-		return {};
+		return flush_output();
 	}
 	io::status finish() noexcept { return flush(); }
-	void emergency_flush() noexcept { suspend_live(); }
+	void emergency_flush() noexcept { emergency_suspend_live(); }
 };
 
 template<typename... Args>
 void print(std::format_string<Args...> fmt, Args&&... args) {
-	write_output(std::format(fmt, std::forward<Args>(args)...));
+	(void)write_output(std::format(fmt, std::forward<Args>(args)...));
 }
 
 template<typename... Args>
 void println(std::format_string<Args...> fmt, Args&&... args) {
 	std::string s = std::format(fmt, std::forward<Args>(args)...);
 	s.push_back('\n');
-	write_output(s);
+	(void)write_output(s);
 }
 
 }
 
-template<typename T>
-struct std::formatter<spaceless::console::styled_value<T>> {
-	std::formatter<std::remove_cvref_t<T>> inner;
+template<typename Stored>
+struct std::formatter<spaceless::console::styled_value<Stored>> {
+	std::formatter<std::remove_cvref_t<Stored>> inner;
 
 	template<typename ParseContext>
 	constexpr auto parse(ParseContext& ctx) {
@@ -253,7 +261,7 @@ struct std::formatter<spaceless::console::styled_value<T>> {
 	}
 
 	template<typename FmtContext>
-	auto format(const spaceless::console::styled_value<T>& sv, FmtContext& ctx) const {
+	auto format(const spaceless::console::styled_value<Stored>& sv, FmtContext& ctx) const {
 		bool use_color = !sv.st.empty() && spaceless::console::resolve_color(sv.color_override);
 		auto out = ctx.out();
 		if (use_color) {

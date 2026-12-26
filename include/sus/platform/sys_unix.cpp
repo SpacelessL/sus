@@ -14,8 +14,9 @@ bool is_stdout_tty() noexcept {
 	return ::isatty(STDOUT_FILENO) != 0;
 }
 
-bool enable_virtual_terminal() noexcept {
-	return is_stdout_tty();
+console_caps query_console_caps() noexcept {
+	bool tty = is_stdout_tty();
+	return { tty, tty, true };
 }
 
 int stdout_width() noexcept {
@@ -23,6 +24,13 @@ int stdout_width() noexcept {
 	if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
 		return static_cast<int>(ws.ws_col);
 	return 80;
+}
+
+int stdout_height() noexcept {
+	winsize ws{};
+	if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0)
+		return static_cast<int>(ws.ws_row);
+	return 24;
 }
 
 std::optional<std::string> get_env(std::string_view name) {

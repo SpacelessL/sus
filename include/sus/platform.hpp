@@ -83,9 +83,16 @@ void write_stderr(const char* data, size_t size) noexcept;
 void write_stdout(const char* data, size_t size) noexcept;
 void sync_handle(native_handle_t handle) noexcept;
 
+struct console_caps {
+	bool is_tty = false;
+	bool vt_enabled = false;
+	bool utf8_output = false;
+};
+
 [[nodiscard]] bool is_stdout_tty() noexcept;
-[[nodiscard]] bool enable_virtual_terminal() noexcept;
+[[nodiscard]] console_caps query_console_caps() noexcept;
 [[nodiscard]] int stdout_width() noexcept;
+[[nodiscard]] int stdout_height() noexcept;
 [[nodiscard]] std::optional<std::string> get_env(std::string_view name);
 [[nodiscard]] uint64_t current_thread_id() noexcept;
 

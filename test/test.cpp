@@ -285,13 +285,102 @@ static void test_core_utilities() {
 			sum += n;
 		CHECK(sum == 10);
 
-		progress_group grp({ .log_on_finish = false });
-		auto g1 = grp.add("task-a", 10.0, { .log_on_finish = false });
-		auto g2 = grp.add_spinner("task-b", { .log_on_finish = false });
-		g1->add(10.0);
-		g2->add(3.0);
+		progress_ptr moved_bar;
+		{
+			auto v1 = progress_range(nums, "moved", { .log_on_finish = false });
+			auto v2 = std::move(v1);
+			moved_bar = v2.bar();
+			for (int n : v2) {
+				if (n == 2) break;
+			}
+		}
+		CHECK(moved_bar->state() == progress_state::cancelled);
+
+		bool stack_sub_threw = false;
+		try {
+			progress_bar stack_parent;
+			(void)stack_parent.sub(1.0);
+		}
+		catch (const std::bad_weak_ptr&) { stack_sub_threw = true; }
+		CHECK(stack_sub_threw);
+
+		const progress_bar const_pb;
+		CHECK(const_pb.snapshot().fraction == 0.0);
+
+		auto saved_styled = console::styled(std::string("owned_temp_styled_string_payload"), st, console::mode::always);
+		CHECK(console::strip_ansi(std::format("{}", saved_styled)) == "owned_temp_styled_string_payload");
+		std::string self_alias = "alias_me";
+		console::append_styled(self_alias, self_alias, st, console::mode::always);
+		CHECK(console::strip_ansi(self_alias) == "alias_mealias_me");
+
+		std::string osc8 = "\033]8;;https://example.com\033\\abcdef\033]8;;\033\\";
+		std::string osc8_trunc = console::truncate(osc8, 3);
+		CHECK(console::strip_ansi(osc8_trunc) == "abc");
+		CHECK(osc8_trunc.find("\033]8;;\033\\") != std::string::npos);
+
+		CHECK(format_duration(std::chrono::duration<double>(1e20), 2, true) == "1.00e+20s");
+		progress_snapshot weird;
+		weird.value = std::numeric_limits<double>::quiet_NaN();
+		weird.fraction = std::numeric_limits<double>::quiet_NaN();
+		progress_theme huge_theme;
+		huge_theme.bar_width = 1'000'000;
+		CHECK(!format_progress_line(weird, huge_theme, 80, 0, false, true).empty());
+
+		auto indet = make_progress("indet", 10.0, { .indeterminate = true, .log_on_finish = false });
+		CHECK(indet->indeterminate());
+		indet->finish();
+
+		auto conc_parent = std::make_shared<progress_bar>();
+		conc_parent->set_range(0.0, 100.0);
+		auto conc_child = conc_parent->sub(100.0, "c");
+		conc_child->set_range(0.0, 100.0);
+		{
+			std::jthread t1([&] { for (int i = 1; i <= 100; ++i) conc_child->set(static_cast<double>(i)); });
+			std::jthread t2([&] { for (int i = 100; i >= 1; --i) conc_child->set(static_cast<double>(i)); });
+			std::jthread t3([&] {
+				for (int i = 0; i < 50; ++i) {
+					conc_parent->pause();
+					conc_parent->resume();
+				}
+			});
+		}
+		CHECK(std::abs(conc_parent->value() - conc_child->value()) < 1e-6);
+
+		auto inner_slot = std::make_shared<console::live_slot>(console::create_live_slot());
+		auto outer_slot = console::create_live_slot([inner_slot](int, std::vector<std::string>&) {});
+		inner_slot.reset();
+		outer_slot.close();
+
+		console::set_options({ .color = console::mode::never, .unicode = console::mode::never, .live = console::mode::always, .synchronized_output = false, .width_override = 80 });
+		int last_tick = 0;
+		auto mut_slot = console::create_live_slot([tick = 0, &last_tick](int, std::vector<std::string>& lines) mutable {
+			last_tick = ++tick;
+			lines.push_back(std::to_string(last_tick));
+		});
+		console::refresh_live();
+		console::refresh_live();
+		CHECK(last_tick == 2);
+		mut_slot.close();
+		console::set_options({ .color = console::mode::never, .unicode = console::mode::always, .live = console::mode::never });
+
+		mpsc_queue<int> fq(2);
+		CHECK(fq.try_enqueue(1));
+		CHECK(fq.try_enqueue(2));
+		CHECK(!fq.try_enqueue(3));
+		CHECK(fq.try_dequeue().value() == 1);
+		CHECK(fq.try_enqueue(3));
+
+		progress_group grp({ .unit = progress_unit::bytes, .log_on_finish = false });
+		auto g1 = grp.add("task-a", 10.0);
+		auto g2 = grp.add_spinner("task-b");
+		CHECK(g1->unit() == progress_unit::bytes);
+		CHECK(g2->indeterminate());
+		std::weak_ptr<progress_bar> w1 = g1.shared();
+		g1 = progress_ptr();
+		CHECK(!w1.expired());
 		grp.finish_all();
-		CHECK(g1->done() && g2->done());
+		CHECK(w1.expired());
+		CHECK(g2->done());
 	}
 
 	int r1 = 10, r2 = 20;

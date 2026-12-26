@@ -4,11 +4,32 @@
 #include <atomic>
 #include <charconv>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 
 namespace spaceless::console {
 
 namespace {
+
+static_assert(std::atomic_bool::is_always_lock_free);
+static_assert(std::atomic_size_t::is_always_lock_free);
+
+std::atomic_bool g_emergency_suspended{ false };
+std::atomic_size_t g_drawn_lines{ 0 };
+std::atomic_bool g_in_sync_output{ false };
+thread_local uint64_t t_rendering_slot_id = 0;
+
+size_t write_uint_stack(char* dst, size_t v) noexcept {
+	char tmp[24];
+	size_t n = 0;
+	do {
+		tmp[n++] = static_cast<char>('0' + (v % 10));
+		v /= 10;
+	} while (v > 0 && n < sizeof(tmp));
+	for (size_t i = 0; i < n; ++i)
+		dst[i] = tmp[n - 1 - i];
+	return n;
+}
 
 void append_uint(std::string& out, uint8_t v) {
 	char buf[8];
@@ -16,28 +37,58 @@ void append_uint(std::string& out, uint8_t v) {
 	if (ec == std::errc{}) out.append(buf, static_cast<size_t>(p - buf));
 }
 
-size_t skip_ansi_escape(std::string_view s, size_t pos) noexcept {
-	if (pos >= s.size() || s[pos] != '\033') return pos;
-	if (pos + 1 >= s.size()) return s.size();
+enum class esc_kind : uint8_t { none, csi, osc_other, osc8_open, osc8_close, other };
+
+struct esc_result {
+	size_t next = 0;
+	esc_kind kind = esc_kind::none;
+	bool complete = false;
+};
+
+esc_result parse_ansi_escape(std::string_view s, size_t pos) noexcept {
+	if (pos >= s.size() || s[pos] != '\033') return { pos, esc_kind::none, false };
+	if (pos + 1 >= s.size()) return { s.size(), esc_kind::other, false };
 	char next = s[pos + 1];
 	if (next == '[') {
 		size_t i = pos + 2;
 		while (i < s.size()) {
 			unsigned char c = static_cast<unsigned char>(s[i++]);
-			if (c >= 0x40 && c <= 0x7E) return i;
+			if (c >= 0x40 && c <= 0x7E) return { i, esc_kind::csi, true };
 		}
-		return s.size();
+		return { s.size(), esc_kind::csi, false };
 	}
 	if (next == ']') {
 		size_t i = pos + 2;
+		size_t body_start = i;
+		size_t body_end = s.size();
+		bool complete = false;
 		while (i < s.size()) {
-			if (s[i] == '\007') return i + 1;
-			if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '\\') return i + 2;
+			if (s[i] == '\007') {
+				body_end = i;
+				i += 1;
+				complete = true;
+				break;
+			}
+			if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '\\') {
+				body_end = i;
+				i += 2;
+				complete = true;
+				break;
+			}
 			++i;
 		}
-		return s.size();
+		esc_kind k = esc_kind::osc_other;
+		std::string_view body = s.substr(body_start, body_end - body_start);
+		if (body.starts_with("8;")) {
+			size_t second = body.find(';', 2);
+			if (second != std::string_view::npos) {
+				std::string_view uri = body.substr(second + 1);
+				k = uri.empty() ? esc_kind::osc8_close : esc_kind::osc8_open;
+			}
+		}
+		return { i, k, complete };
 	}
-	return pos + 2;
+	return { pos + 2, esc_kind::other, true };
 }
 
 struct utf8_char {
@@ -48,23 +99,30 @@ struct utf8_char {
 utf8_char decode_utf8(std::string_view s, size_t pos) noexcept {
 	unsigned char b0 = static_cast<unsigned char>(s[pos]);
 	if (b0 < 0x80) return { b0, 1 };
-	if ((b0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+	if (b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < s.size()) {
 		unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
 		if ((b1 & 0xC0) == 0x80)
 			return { (static_cast<uint32_t>(b0 & 0x1F) << 6) | (b1 & 0x3F), 2 };
 	}
-	else if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+	else if (b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < s.size()) {
 		unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
 		unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
-		if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80)
-			return { (static_cast<uint32_t>(b0 & 0x0F) << 12) | (static_cast<uint32_t>(b1 & 0x3F) << 6) | (b2 & 0x3F), 3 };
+		if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+			uint32_t cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) | (static_cast<uint32_t>(b1 & 0x3F) << 6) | (b2 & 0x3F);
+			if (cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF))
+				return { cp, 3 };
+		}
 	}
-	else if ((b0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+	else if (b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < s.size()) {
 		unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
 		unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
 		unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
-		if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80)
-			return { (static_cast<uint32_t>(b0 & 0x07) << 18) | (static_cast<uint32_t>(b1 & 0x3F) << 12) | (static_cast<uint32_t>(b2 & 0x3F) << 6) | (b3 & 0x3F), 4 };
+		if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+			uint32_t cp = (static_cast<uint32_t>(b0 & 0x07) << 18) | (static_cast<uint32_t>(b1 & 0x3F) << 12)
+				| (static_cast<uint32_t>(b2 & 0x3F) << 6) | (b3 & 0x3F);
+			if (cp >= 0x10000 && cp <= 0x10FFFF)
+				return { cp, 4 };
+		}
 	}
 	return { 0xFFFD, 1 };
 }
@@ -112,22 +170,28 @@ bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
 	return false;
 }
 
-bool detect_color_env(bool tty) noexcept {
+bool is_dumb_term() noexcept {
+	if (auto term = platform::get_env("TERM"); term && *term == "dumb")
+		return true;
+	return false;
+}
+
+bool detect_color_env(const platform::console_caps& caps) noexcept {
 	if (auto no_color = platform::get_env("NO_COLOR"); no_color && !no_color->empty())
 		return false;
 	if (auto force = platform::get_env("CLICOLOR_FORCE"); force && !force->empty() && *force != "0")
 		return true;
-	if (auto force = platform::get_env("FORCE_COLOR"); force && !force->empty() && *force != "0")
-		return true;
+	if (auto force = platform::get_env("FORCE_COLOR"); force && !force->empty())
+		return *force != "0";
 	if (auto clicolor = platform::get_env("CLICOLOR"); clicolor && *clicolor == "0")
 		return false;
-	if (!tty) return false;
-	if (auto term = platform::get_env("TERM"); term && *term == "dumb")
+	if (!caps.is_tty || !caps.vt_enabled || is_dumb_term())
 		return false;
 	return true;
 }
 
-bool detect_unicode_env() noexcept {
+bool detect_unicode_env(const platform::console_caps& caps) noexcept {
+	if (!caps.utf8_output || is_dumb_term()) return false;
 	for (const char* name : { "LC_ALL", "LC_CTYPE", "LANG" }) {
 		if (auto val = platform::get_env(name); val && !val->empty())
 			return contains_ci(*val, "utf-8") || contains_ci(*val, "utf8");
@@ -135,9 +199,52 @@ bool detect_unicode_env() noexcept {
 	return true;
 }
 
-struct slot_entry {
+std::string sanitize_live_line(std::string_view raw) {
+	std::string out;
+	out.reserve(raw.size());
+	size_t col = 0;
+	for (size_t i = 0; i < raw.size(); ) {
+		char c = raw[i];
+		if (c == '\r' || c == '\n') break;
+		if (c == '\t') {
+			size_t spaces = 4 - (col % 4);
+			out.append(spaces, ' ');
+			col += spaces;
+			++i;
+			continue;
+		}
+		if (c == '\033') {
+			auto esc = parse_ansi_escape(raw, i);
+			if (esc.complete && ((esc.kind == esc_kind::csi && raw[esc.next - 1] == 'm')
+				|| esc.kind == esc_kind::osc8_open || esc.kind == esc_kind::osc8_close))
+				out.append(raw.substr(i, esc.next - i));
+			i = esc.next;
+			continue;
+		}
+		unsigned char uc = static_cast<unsigned char>(c);
+		if (uc < 0x20 || uc == 0x7F) {
+			++i;
+			continue;
+		}
+		auto ch = decode_utf8(raw, i);
+		out.append(raw.substr(i, ch.bytes));
+		col += codepoint_width(ch.cp);
+		i += ch.bytes;
+	}
+	return out;
+}
+
+struct renderer_holder {
+	std::mutex call_mutex;
+	live_render_fn fn;
+	explicit renderer_holder(live_render_fn f) : fn(std::move(f)) {}
+};
+
+struct slot_state {
 	uint64_t id = 0;
-	live_render_fn renderer;
+	bool active = true;
+	uint64_t revision = 1;
+	std::shared_ptr<renderer_holder> renderer;
 	std::vector<std::string> lines;
 };
 
@@ -149,32 +256,30 @@ struct console_runtime {
 	bool cached_color = false;
 	bool cached_unicode = true;
 	bool cached_live = false;
+	bool user_suspended = false;
 	bool at_line_start = true;
 	uint64_t next_id = 1;
-	std::vector<slot_entry> slots;
+	std::vector<std::shared_ptr<slot_state>> slots;
 	std::string last_frame;
-	std::atomic_size_t active_slot_count = 0;
-	std::atomic_size_t drawn_lines = 0;
-	std::atomic_bool suspended = false;
+	std::atomic_size_t active_slot_count{ 0 };
+	std::atomic_bool refresh_busy{ false };
 
 	void recompute_caps_locked() noexcept {
-		cached_tty = platform::is_stdout_tty();
-		if (cached_tty) (void)platform::enable_virtual_terminal();
+		auto caps = platform::query_console_caps();
+		cached_tty = caps.is_tty;
 
 		if (opts.color == mode::always) cached_color = true;
 		else if (opts.color == mode::never) cached_color = false;
-		else cached_color = detect_color_env(cached_tty);
+		else cached_color = detect_color_env(caps);
 
 		if (opts.unicode == mode::always) cached_unicode = true;
 		else if (opts.unicode == mode::never) cached_unicode = false;
-		else cached_unicode = detect_unicode_env();
+		else cached_unicode = detect_unicode_env(caps);
 
 		if (opts.live == mode::always) cached_live = true;
 		else if (opts.live == mode::never) cached_live = false;
-		else {
-			auto term = platform::get_env("TERM");
-			cached_live = cached_tty && (!term || *term != "dumb");
-		}
+		else cached_live = caps.is_tty && caps.vt_enabled && !is_dumb_term();
+
 		initialized = true;
 	}
 
@@ -188,13 +293,19 @@ struct console_runtime {
 		return w > 0 ? w : 80;
 	}
 
+	int effective_height_locked() const noexcept {
+		if (opts.height_override > 0) return opts.height_override;
+		int h = platform::stdout_height();
+		return h > 0 ? h : 24;
+	}
+
 	void append_clear_live(std::string& out, size_t n) const {
 		if (n == 0) return;
 		if (n > 1) {
 			out += "\033[";
 			char buf[24];
-			auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), n - 1);
-			if (ec == std::errc{}) out.append(buf, static_cast<size_t>(p - buf));
+			size_t len = write_uint_stack(buf, n - 1);
+			out.append(buf, len);
 			out.push_back('A');
 		}
 		out += "\r\033[J";
@@ -202,87 +313,143 @@ struct console_runtime {
 
 	std::string build_live_frame_locked(size_t& out_line_count) const {
 		int w = effective_width_locked();
+		int h = effective_height_locked();
 		size_t max_cols = w > 1 ? static_cast<size_t>(w - 1) : 1;
+		size_t max_rows = h > 1 ? static_cast<size_t>(h - 1) : 1;
 		std::string frame;
 		out_line_count = 0;
 		for (const auto& slot : slots) {
-			for (const auto& raw_line : slot.lines) {
+			for (const auto& raw_line : slot->lines) {
+				if (out_line_count >= max_rows) return frame;
 				if (out_line_count > 0) frame.push_back('\n');
-				std::string_view sv = raw_line;
-				if (auto nl = sv.find_first_of("\r\n"); nl != std::string_view::npos)
-					sv = sv.substr(0, nl);
-				if (visible_width(sv) > max_cols)
-					frame += truncate(sv, max_cols);
+				std::string clean = sanitize_live_line(raw_line);
+				if (visible_width(clean) > max_cols)
+					frame += truncate(clean, max_cols);
 				else
-					frame += sv;
+					frame += clean;
 				++out_line_count;
 			}
 		}
 		return frame;
 	}
 
-	void commit_live_locked(bool force_redraw) noexcept {
-		if (suspended.load(std::memory_order_acquire)) return;
+	io::status write_raw_stdout(std::string_view data, bool do_flush) noexcept {
+		if (!data.empty()) {
+			if (std::fwrite(data.data(), 1, data.size(), stdout) != data.size())
+				return std::unexpected(io::errc::io_error);
+		}
+		if (do_flush && std::fflush(stdout) != 0)
+			return std::unexpected(io::errc::io_error);
+		return {};
+	}
+
+	io::status clear_drawn_live_locked() noexcept {
+		size_t prev_lines = g_drawn_lines.load(std::memory_order_acquire);
+		if (prev_lines == 0) {
+			last_frame.clear();
+			return {};
+		}
+		std::string out;
+		out.reserve(48);
+		bool sync = opts.synchronized_output && cached_live;
+		if (sync) {
+			out += "\033[?2026h";
+			g_in_sync_output.store(true, std::memory_order_release);
+		}
+		append_clear_live(out, prev_lines);
+		if (sync) out += "\033[?2026l";
+		auto st = write_raw_stdout(out, true);
+		g_in_sync_output.store(false, std::memory_order_release);
+		if (st) {
+			last_frame.clear();
+			g_drawn_lines.store(0, std::memory_order_release);
+		}
+		return st;
+	}
+
+	io::status commit_live_locked(bool force_redraw) noexcept {
+		if (g_emergency_suspended.load(std::memory_order_acquire) || user_suspended) return {};
 		ensure_init_locked();
-		if (!cached_live || !at_line_start) return;
+		if (!cached_live || !at_line_start) return {};
 
 		size_t new_lines = 0;
 		std::string frame = build_live_frame_locked(new_lines);
-		size_t prev_lines = drawn_lines.load(std::memory_order_acquire);
+		size_t prev_lines = g_drawn_lines.load(std::memory_order_acquire);
 
 		if (!force_redraw && new_lines == prev_lines && frame == last_frame)
-			return;
+			return {};
 		if (prev_lines == 0 && new_lines == 0)
-			return;
+			return {};
 
 		std::string out;
 		out.reserve(frame.size() + 64);
-		if (opts.synchronized_output) out += "\033[?2026h";
+		bool sync = opts.synchronized_output;
+		if (sync) {
+			out += "\033[?2026h";
+			g_in_sync_output.store(true, std::memory_order_release);
+		}
 		append_clear_live(out, prev_lines);
 		if (new_lines > 0) out += frame;
-		if (opts.synchronized_output) out += "\033[?2026l";
+		if (sync) out += "\033[?2026l";
 
-		(void)std::fwrite(out.data(), 1, out.size(), stdout);
-		(void)std::fflush(stdout);
-		last_frame = std::move(frame);
-		drawn_lines.store(new_lines, std::memory_order_release);
+		auto st = write_raw_stdout(out, true);
+		g_in_sync_output.store(false, std::memory_order_release);
+		if (st) {
+			last_frame = std::move(frame);
+			g_drawn_lines.store(new_lines, std::memory_order_release);
+		}
+		return st;
 	}
 
-	void write_text_locked(std::string_view text) noexcept {
-		if (text.empty()) return;
+	io::status write_text_locked(std::string_view text) noexcept {
+		if (text.empty()) return {};
 		ensure_init_locked();
 
-		size_t prev_lines = drawn_lines.load(std::memory_order_acquire);
-		bool can_redraw = !suspended.load(std::memory_order_acquire) && cached_live && !slots.empty();
+		size_t prev_lines = g_drawn_lines.load(std::memory_order_acquire);
 		bool ends_nl = text.back() == '\n';
 
-		if (prev_lines == 0 && (!can_redraw || !ends_nl)) {
-			(void)std::fwrite(text.data(), 1, text.size(), stdout);
-			at_line_start = ends_nl;
-			return;
+		if (!at_line_start && prev_lines == 0) {
+			auto st = write_raw_stdout(text, false);
+			if (st) {
+				at_line_start = ends_nl;
+				if (ends_nl && !g_emergency_suspended.load(std::memory_order_acquire) && !user_suspended && cached_live && !slots.empty())
+					(void)commit_live_locked(true);
+			}
+			return st;
+		}
+
+		bool can_redraw = !g_emergency_suspended.load(std::memory_order_acquire) && !user_suspended && cached_live && !slots.empty() && ends_nl;
+		size_t new_lines = 0;
+		std::string frame;
+		if (can_redraw)
+			frame = build_live_frame_locked(new_lines);
+
+		if (prev_lines == 0 && new_lines == 0) {
+			auto st = write_raw_stdout(text, false);
+			if (st) at_line_start = ends_nl;
+			return st;
 		}
 
 		std::string out;
-		out.reserve(text.size() + last_frame.size() + 64);
-		if (opts.synchronized_output && cached_live) out += "\033[?2026h";
+		out.reserve(text.size() + frame.size() + 64);
+		bool sync = opts.synchronized_output && cached_live;
+		if (sync) {
+			out += "\033[?2026h";
+			g_in_sync_output.store(true, std::memory_order_release);
+		}
 		append_clear_live(out, prev_lines);
 		out.append(text);
-		at_line_start = ends_nl;
+		if (new_lines > 0) out += frame;
+		if (sync) out += "\033[?2026l";
 
-		size_t new_lines = 0;
-		if (can_redraw && ends_nl) {
-			std::string frame = build_live_frame_locked(new_lines);
-			if (new_lines > 0) out += frame;
-			last_frame = std::move(frame);
+		auto st = write_raw_stdout(out, true);
+		g_in_sync_output.store(false, std::memory_order_release);
+		if (st) {
+			at_line_start = ends_nl;
+			last_frame = new_lines > 0 ? std::move(frame) : std::string{};
+			g_drawn_lines.store(new_lines, std::memory_order_release);
 		}
-		else
-			last_frame.clear();
-
-		if (opts.synchronized_output && cached_live) out += "\033[?2026l";
-
-		(void)std::fwrite(out.data(), 1, out.size(), stdout);
-		if (new_lines > 0 || prev_lines > 0) (void)std::fflush(stdout);
-		drawn_lines.store(new_lines, std::memory_order_release);
+		return st;
 	}
 };
 
@@ -347,7 +514,7 @@ size_t visible_width(std::string_view s) noexcept {
 	size_t w = 0;
 	for (size_t i = 0; i < s.size(); ) {
 		if (s[i] == '\033') {
-			i = skip_ansi_escape(s, i);
+			i = parse_ansi_escape(s, i).next;
 			continue;
 		}
 		auto ch = decode_utf8(s, i);
@@ -362,7 +529,7 @@ std::string strip_ansi(std::string_view s) {
 	out.reserve(s.size());
 	for (size_t i = 0; i < s.size(); ) {
 		if (s[i] == '\033') {
-			i = skip_ansi_escape(s, i);
+			i = parse_ansi_escape(s, i).next;
 			continue;
 		}
 		out.push_back(s[i++]);
@@ -376,15 +543,20 @@ std::string truncate(std::string_view s, size_t max_cols, std::string_view ellip
 	size_t budget = max_cols > ell_w ? max_cols - ell_w : 0;
 
 	std::string out;
-	out.reserve(s.size() + reset_sgr.size());
+	out.reserve(s.size() + 24);
 	size_t cur_w = 0;
-	bool saw_ansi = false;
+	bool saw_csi = false;
+	bool in_osc8 = false;
 	for (size_t i = 0; i < s.size(); ) {
 		if (s[i] == '\033') {
-			size_t next = skip_ansi_escape(s, i);
-			out.append(s.substr(i, next - i));
-			saw_ansi = true;
-			i = next;
+			auto esc = parse_ansi_escape(s, i);
+			if (esc.complete) {
+				out.append(s.substr(i, esc.next - i));
+				if (esc.kind == esc_kind::csi) saw_csi = true;
+				else if (esc.kind == esc_kind::osc8_open) in_osc8 = true;
+				else if (esc.kind == esc_kind::osc8_close) in_osc8 = false;
+			}
+			i = esc.next;
 			continue;
 		}
 		auto ch = decode_utf8(s, i);
@@ -394,7 +566,8 @@ std::string truncate(std::string_view s, size_t max_cols, std::string_view ellip
 		cur_w += cw;
 		i += ch.bytes;
 	}
-	if (saw_ansi) out.append(reset_sgr);
+	if (in_osc8) out += "\033]8;;\033\\";
+	if (saw_csi) out.append(reset_sgr);
 	if (ell_w <= max_cols) out.append(ellipsis);
 	return out;
 }
@@ -402,9 +575,14 @@ std::string truncate(std::string_view s, size_t max_cols, std::string_view ellip
 void init(init_option opt) noexcept {
 	auto& rt = runtime();
 	std::lock_guard guard(rt.mutex);
+	(void)rt.clear_drawn_live_locked();
 	rt.opts = opt;
-	rt.suspended.store(false, std::memory_order_release);
+	rt.user_suspended = false;
+	g_emergency_suspended.store(false, std::memory_order_release);
+	rt.last_frame.clear();
 	rt.recompute_caps_locked();
+	if (rt.cached_live && !rt.slots.empty())
+		(void)rt.commit_live_locked(true);
 }
 
 void set_options(init_option opt) noexcept {
@@ -446,6 +624,13 @@ bool live_enabled() noexcept {
 	return rt.cached_live;
 }
 
+bool live_suspended() noexcept {
+	if (g_emergency_suspended.load(std::memory_order_acquire)) return true;
+	auto& rt = runtime();
+	std::lock_guard guard(rt.mutex);
+	return rt.user_suspended;
+}
+
 int width() noexcept {
 	auto& rt = runtime();
 	std::lock_guard guard(rt.mutex);
@@ -453,12 +638,24 @@ int width() noexcept {
 	return rt.effective_width_locked();
 }
 
+int height() noexcept {
+	auto& rt = runtime();
+	std::lock_guard guard(rt.mutex);
+	rt.ensure_init_locked();
+	return rt.effective_height_locked();
+}
+
 live_slot create_live_slot(live_render_fn renderer) {
+	auto holder = renderer ? std::make_shared<renderer_holder>(std::move(renderer)) : std::shared_ptr<renderer_holder>{};
+	auto slot = std::make_shared<slot_state>();
+	slot->renderer = std::move(holder);
+
 	auto& rt = runtime();
 	std::lock_guard guard(rt.mutex);
 	rt.ensure_init_locked();
 	uint64_t id = rt.next_id++;
-	rt.slots.push_back(slot_entry{ id, std::move(renderer), {} });
+	slot->id = id;
+	rt.slots.push_back(std::move(slot));
 	rt.active_slot_count.store(rt.slots.size(), std::memory_order_release);
 	return live_slot(id);
 }
@@ -468,28 +665,38 @@ bool has_live_slots() noexcept {
 }
 
 void live_slot::set_renderer(live_render_fn fn) {
-	if (id_ == 0) return;
-	auto& rt = runtime();
-	std::lock_guard guard(rt.mutex);
-	for (auto& s : rt.slots) {
-		if (s.id == id_) {
-			s.renderer = std::move(fn);
-			break;
+	uint64_t target = id_.load(std::memory_order_acquire);
+	if (target == 0) return;
+	auto next = fn ? std::make_shared<renderer_holder>(std::move(fn)) : std::shared_ptr<renderer_holder>{};
+	std::shared_ptr<renderer_holder> retired;
+	{
+		auto& rt = runtime();
+		std::lock_guard guard(rt.mutex);
+		for (auto& s : rt.slots) {
+			if (s->id == target) {
+				retired = std::exchange(s->renderer, std::move(next));
+				++s->revision;
+				break;
+			}
 		}
 	}
+	if (retired && t_rendering_slot_id != target)
+		std::lock_guard drain(retired->call_mutex);
 }
 
 void live_slot::set_lines(std::vector<std::string> lines) {
-	if (id_ == 0) return;
+	uint64_t target = id_.load(std::memory_order_acquire);
+	if (target == 0) return;
 	auto& rt = runtime();
 	std::lock_guard guard(rt.mutex);
 	for (auto& s : rt.slots) {
-		if (s.id == id_) {
-			s.lines = std::move(lines);
+		if (s->id == target) {
+			s->lines = std::move(lines);
+			++s->revision;
 			break;
 		}
 	}
-	rt.commit_live_locked(false);
+	(void)rt.commit_live_locked(false);
 }
 
 void live_slot::set_line(std::string line) {
@@ -503,102 +710,141 @@ void live_slot::clear() {
 }
 
 void live_slot::close(bool leave_output) {
-	if (id_ == 0) return;
-	uint64_t target = std::exchange(id_, 0);
-	auto& rt = runtime();
-	std::lock_guard guard(rt.mutex);
-	std::string left;
-	auto it = std::find_if(rt.slots.begin(), rt.slots.end(), [target](const slot_entry& e) { return e.id == target; });
-	if (it != rt.slots.end()) {
-		if (leave_output && rt.cached_live) {
-			for (const auto& l : it->lines) {
-				left += l;
-				left.push_back('\n');
+	uint64_t target = id_.exchange(0, std::memory_order_acq_rel);
+	if (target == 0) return;
+
+	std::shared_ptr<slot_state> removed;
+	std::shared_ptr<renderer_holder> retired_renderer;
+	{
+		auto& rt = runtime();
+		std::lock_guard guard(rt.mutex);
+		std::string left;
+		auto it = std::find_if(rt.slots.begin(), rt.slots.end(), [target](const auto& s) { return s->id == target; });
+		if (it != rt.slots.end()) {
+			removed = std::move(*it);
+			removed->active = false;
+			++removed->revision;
+			retired_renderer = std::move(removed->renderer);
+			if (leave_output && rt.cached_live) {
+				for (const auto& l : removed->lines) {
+					left += sanitize_live_line(l);
+					left.push_back('\n');
+				}
 			}
+			rt.slots.erase(it);
+			rt.active_slot_count.store(rt.slots.size(), std::memory_order_release);
 		}
-		rt.slots.erase(it);
-		rt.active_slot_count.store(rt.slots.size(), std::memory_order_release);
+		if (!left.empty())
+			(void)rt.write_text_locked(left);
+		else
+			(void)rt.commit_live_locked(true);
 	}
-	if (!left.empty())
-		rt.write_text_locked(left);
-	else
-		rt.commit_live_locked(true);
+	if (retired_renderer && t_rendering_slot_id != target)
+		std::lock_guard drain(retired_renderer->call_mutex);
 }
 
 void refresh_live() noexcept {
+	if (g_emergency_suspended.load(std::memory_order_acquire)) return;
 	auto& rt = runtime();
-	if (rt.suspended.load(std::memory_order_acquire)) return;
 	if (rt.active_slot_count.load(std::memory_order_acquire) == 0) return;
+	if (rt.refresh_busy.exchange(true, std::memory_order_acq_rel)) return;
+
+	struct busy_guard {
+		std::atomic_bool& f;
+		~busy_guard() { f.store(false, std::memory_order_release); }
+	} guard_busy{ rt.refresh_busy };
+
+	struct task_item {
+		std::shared_ptr<slot_state> slot;
+		std::shared_ptr<renderer_holder> holder;
+		uint64_t rev = 0;
+	};
 
 	int w = 80;
-	std::vector<std::pair<uint64_t, live_render_fn>> pending;
+	std::vector<task_item> tasks;
 	{
 		std::lock_guard guard(rt.mutex);
 		rt.ensure_init_locked();
-		if (!rt.cached_live || rt.slots.empty()) return;
+		if (rt.user_suspended || !rt.cached_live || rt.slots.empty()) return;
 		w = rt.effective_width_locked();
-		pending.reserve(rt.slots.size());
+		tasks.reserve(rt.slots.size());
 		for (const auto& s : rt.slots)
-			if (s.renderer) pending.emplace_back(s.id, s.renderer);
+			if (s->renderer) tasks.push_back({ s, s->renderer, s->revision });
 	}
 
-	std::vector<std::pair<uint64_t, std::vector<std::string>>> rendered;
-	rendered.reserve(pending.size());
-	for (auto& [id, fn] : pending) {
+	std::vector<std::pair<task_item, std::vector<std::string>>> results;
+	results.reserve(tasks.size());
+	for (auto& item : tasks) {
 		std::vector<std::string> lines;
-		try { fn(w, lines); }
-		catch (...) {}
-		rendered.emplace_back(id, std::move(lines));
+		{
+			std::lock_guard call_lock(item.holder->call_mutex);
+			uint64_t prev_id = std::exchange(t_rendering_slot_id, item.slot->id);
+			try { item.holder->fn(w, lines); }
+			catch (...) {}
+			t_rendering_slot_id = prev_id;
+		}
+		results.emplace_back(std::move(item), std::move(lines));
 	}
 
 	{
 		std::lock_guard guard(rt.mutex);
-		for (auto& [id, lines] : rendered) {
-			for (auto& s : rt.slots) {
-				if (s.id == id) {
-					s.lines = std::move(lines);
-					break;
-				}
-			}
+		for (auto& [item, lines] : results) {
+			if (item.slot->active && item.slot->revision == item.rev)
+				item.slot->lines = std::move(lines);
 		}
-		rt.commit_live_locked(false);
+		(void)rt.commit_live_locked(false);
 	}
 }
 
 void suspend_live() noexcept {
 	auto& rt = runtime();
-	rt.suspended.store(true, std::memory_order_seq_cst);
-	size_t n = rt.drawn_lines.exchange(0, std::memory_order_acq_rel);
-	if (n == 0) return;
-	static constexpr std::string_view kClear = "\r\033[J\n";
+	std::lock_guard guard(rt.mutex);
+	rt.user_suspended = true;
+	(void)rt.clear_drawn_live_locked();
+}
+
+void resume_live() noexcept {
+	auto& rt = runtime();
+	std::lock_guard guard(rt.mutex);
+	rt.user_suspended = false;
+	if (!g_emergency_suspended.load(std::memory_order_acquire) && rt.cached_live && !rt.slots.empty())
+		(void)rt.commit_live_locked(true);
+}
+
+void emergency_suspend_live() noexcept {
+	g_emergency_suspended.store(true, std::memory_order_seq_cst);
+	bool was_sync = g_in_sync_output.exchange(false, std::memory_order_acq_rel);
+	size_t n = g_drawn_lines.exchange(0, std::memory_order_acq_rel);
+	if (!was_sync && n == 0) return;
+
+	char buf[96];
+	size_t pos = 0;
+	auto append_lit = [&](std::string_view sv) noexcept {
+		for (char c : sv)
+			if (pos < sizeof(buf)) buf[pos++] = c;
+	};
+	if (was_sync) append_lit("\033[?2026l");
 	if (n > 1) {
-		char buf[32];
-		buf[0] = '\033';
-		buf[1] = '[';
-		auto [p, ec] = std::to_chars(buf + 2, buf + sizeof(buf) - 8, n - 1);
-		if (ec == std::errc{}) {
-			*p++ = 'A';
-			*p++ = '\r';
-			*p++ = '\033';
-			*p++ = '[';
-			*p++ = 'J';
-			platform::write_stdout(buf, static_cast<size_t>(p - buf));
-			return;
-		}
+		append_lit("\033[");
+		if (pos + 24 < sizeof(buf))
+			pos += write_uint_stack(buf + pos, n - 1);
+		append_lit("A");
 	}
-	platform::write_stdout(kClear.data(), kClear.size());
+	if (n > 0) append_lit("\r\033[J");
+	append_lit("\033[0m");
+	platform::write_stdout(buf, pos);
 }
 
-void write_output(std::string_view text) noexcept {
+io::status write_output(std::string_view text) noexcept {
 	auto& rt = runtime();
 	std::lock_guard guard(rt.mutex);
-	rt.write_text_locked(text);
+	return rt.write_text_locked(text);
 }
 
-void flush_output() noexcept {
+io::status flush_output() noexcept {
 	auto& rt = runtime();
 	std::lock_guard guard(rt.mutex);
-	(void)std::fflush(stdout);
+	return rt.write_raw_stdout({}, true);
 }
 
 }

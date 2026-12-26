@@ -20,6 +20,16 @@ static std::atomic_bool g_crashing = false;
 static std::atomic_bool g_stopped = false;
 static std::atomic<logger_manager*> g_manager_ptr = nullptr;
 static std::atomic<io::native_handle_t> g_emergency_file = io::invalid_handle;
+static constexpr size_t kMaxEmergencyLoggers = 32;
+static std::array<std::atomic<logger*>, kMaxEmergencyLoggers> g_emergency_loggers{};
+
+static void publish_emergency_logger(logger* lg) noexcept {
+	for (auto& slot : g_emergency_loggers) {
+		logger* expected = nullptr;
+		if (slot.compare_exchange_strong(expected, lg, std::memory_order_release, std::memory_order_relaxed))
+			return;
+	}
+}
 
 static const char* level_tag(log_level level) noexcept {
 	switch (level) {
@@ -115,8 +125,12 @@ public:
 	}
 
 	void register_logger(std::unique_ptr<logger> lg) {
-		std::lock_guard guard(log_mutex_);
-		loggers_.emplace_back(std::move(lg));
+		logger* raw = lg.get();
+		{
+			std::lock_guard guard(log_mutex_);
+			loggers_.emplace_back(std::move(lg));
+		}
+		publish_emergency_logger(raw);
 	}
 
 	void register_sync_logger(std::unique_ptr<logger> lg) {
@@ -138,8 +152,9 @@ public:
 				if (lg->should_log(record.level))
 					lg->log(record);
 		}
-		if (t_is_logger_thread && mpsc_queue_.approximate_full()) {
-			emergency_write_record(record);
+		if (t_is_logger_thread) {
+			if (!mpsc_queue_.try_enqueue(std::move(record)))
+				emergency_write_record(record);
 			return;
 		}
 		mpsc_queue_.enqueue(std::move(record));
@@ -147,17 +162,17 @@ public:
 
 	void emergency_drain() noexcept {
 		g_crashing.store(true, std::memory_order_seq_cst);
-		console::suspend_live();
+		console::emergency_suspend_live();
 
 		if (!t_is_logger_thread) {
 			for (int i = 0; i < 10000 && in_worker_io_.load(std::memory_order_seq_cst); ++i)
 				std::this_thread::yield();
 		}
 		if (!in_worker_io_.load(std::memory_order_seq_cst)) {
-			for (auto&& lg : loggers_)
-				lg->emergency_flush();
-			for (auto&& lg : sync_loggers_)
-				lg->emergency_flush();
+			for (auto& slot : g_emergency_loggers) {
+				if (auto* lg = slot.load(std::memory_order_acquire))
+					lg->emergency_flush();
+			}
 			mpsc_queue_.for_each_pending([](const log_record& record) noexcept {
 				emergency_write_record(record);
 			});
@@ -335,6 +350,12 @@ void logging::flush() noexcept {
 		mgr->await_flush();
 }
 
+void logging::ensure_worker_started() {
+	if (g_stopped.load(std::memory_order_acquire) || g_crashing.load(std::memory_order_acquire))
+		return;
+	(void)get_logger_manager();
+}
+
 namespace detail {
 void publish_emergency_handle(io::native_handle_t& tracked, io::native_handle_t current) noexcept {
 	if (tracked == current) return;
@@ -373,6 +394,7 @@ void logging::emergency_write(std::string_view message) noexcept {
 }
 
 void logging::emergency_flush() noexcept {
+	console::emergency_suspend_live();
 	if (auto* mgr = g_manager_ptr.load(std::memory_order_acquire))
 		mgr->emergency_drain();
 	else

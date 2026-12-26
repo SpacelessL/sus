@@ -48,6 +48,39 @@ public:
 		}
 	}
 
+	template<typename ...Args>
+	[[nodiscard]] bool try_enqueue(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+		auto claim = [this]() noexcept -> std::optional<size_t> {
+			size_t pos = tail_.load(std::memory_order_relaxed);
+			while (true) {
+				Slot& slot = slots_[pos & mask_];
+				size_t seq = slot.sequence.load(std::memory_order_acquire);
+				intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
+				if (diff == 0) {
+					if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
+						return pos;
+				}
+				else if (diff < 0)
+					return std::nullopt;
+				else
+					pos = tail_.load(std::memory_order_relaxed);
+			}
+		};
+		if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
+			auto pos = claim();
+			if (!pos) return false;
+			slots_[*pos & mask_].emplace(*pos + 1, std::forward<Args>(args)...);
+			return true;
+		}
+		else {
+			T tmp(std::forward<Args>(args)...);
+			auto pos = claim();
+			if (!pos) return false;
+			slots_[*pos & mask_].emplace(*pos + 1, std::move(tmp));
+			return true;
+		}
+	}
+
 	std::optional<T> try_dequeue() noexcept(std::is_nothrow_move_constructible_v<T>) {
 		size_t h = head_.load(std::memory_order_relaxed);
 		Slot& slot = slots_[h & mask_];

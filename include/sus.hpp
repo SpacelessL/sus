@@ -2,6 +2,7 @@
 
 #include "sus/platform.hpp"
 #include "sus/io.hpp"
+#include "sus/console.hpp"
 #include "sus/logging.hpp"
 #include "sus/crash.hpp"
 #include "sus/benchmark.hpp"
@@ -22,8 +23,9 @@
 namespace spaceless {
 
 struct init_option {
-	logging::init_option logging_option;
-	crash::init_option crash_option;
+	console::init_option console_option = {};
+	logging::init_option logging_option = {};
+	crash::init_option crash_option = {};
 };
 
 void init(int argc, char** argv, init_option option = {});

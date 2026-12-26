@@ -80,9 +80,11 @@ using crash_callback_t = void(*)(const crash_context&) noexcept;
 [[nodiscard]] bool write_all(native_handle_t handle, const char* data, size_t size) noexcept;
 [[nodiscard]] intptr_t read_some(native_handle_t handle, char* dst, size_t size) noexcept;
 void write_stderr(const char* data, size_t size) noexcept;
+void write_stdout(const char* data, size_t size) noexcept;
 void sync_handle(native_handle_t handle) noexcept;
 
 [[nodiscard]] bool is_stdout_tty() noexcept;
+[[nodiscard]] bool enable_virtual_terminal() noexcept;
 [[nodiscard]] int stdout_width() noexcept;
 [[nodiscard]] std::optional<std::string> get_env(std::string_view name);
 [[nodiscard]] uint64_t current_thread_id() noexcept;

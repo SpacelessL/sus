@@ -11,21 +11,6 @@
 
 namespace spaceless {
 
-static void exception_fallback(const char* source, const char* exception, const char* reason, const log_record& record) {
-	(void)std::fputs(source, stderr);
-	(void)std::fputs(" has exception because of ", stderr);
-	(void)std::fputs(exception, stderr);
-	(void)std::fputs("(", stderr);
-	(void)std::fputs(reason, stderr);
-	(void)std::fputs("), original message: ", stderr);
-	(void)std::fputs(record.message.c_str(), stderr);
-	(void)std::fputs("\n", stderr);
-}
-
-#define SUS_LOGGER_CATCH_EXCEPTIONS(source) \
-	catch (const std::exception& e) { exception_fallback(source, "exception", e.what(), record); } \
-	catch (...) { exception_fallback(source, "unknown_exception", "none", record); }
-
 class logger_manager;
 
 namespace {
@@ -96,6 +81,8 @@ public:
 					flush_counter_.force_update();
 					dirty = false;
 				}
+				if (console::has_live_slots() && live_counter_.update(0.065))
+					console::refresh_live();
 
 				sleep();
 			}
@@ -160,6 +147,7 @@ public:
 
 	void emergency_drain() noexcept {
 		g_crashing.store(true, std::memory_order_seq_cst);
+		console::suspend_live();
 
 		if (!t_is_logger_thread) {
 			for (int i = 0; i < 10000 && in_worker_io_.load(std::memory_order_seq_cst); ++i)
@@ -270,6 +258,7 @@ private:
 
 	std::vector<log_record> to_be_logged_;
 	time_rate_limited_counter<> flush_counter_;
+	time_rate_limited_counter<> live_counter_;
 	mpsc_queue<log_record> mpsc_queue_;
 };
 
@@ -289,35 +278,16 @@ static logger_manager& get_logger_manager() {
 static std::atomic<log_level> g_level = log_level::info;
 }
 
-class terminal_logger : public logger {
-public:
-	terminal_logger() : use_color_(io::is_stdout_tty()) {
-		buf_.reserve(4096);
-	}
-
-	void log(const log_record& record) noexcept override {
-		try {
-			buf_.clear();
-			if (use_color_)
-				std::format_to(std::back_inserter(buf_), "{:c}\n", record);
-			else
-				std::format_to(std::back_inserter(buf_), "{}\n", record);
-			(void)std::fwrite(buf_.data(), 1, buf_.size(), stdout);
-		}
-		SUS_LOGGER_CATCH_EXCEPTIONS("terminal_logger")
-	}
-	void flush() noexcept override {
-		(void)std::fflush(stdout);
-	}
-
-private:
-	bool use_color_ = false;
-	std::string buf_;
-};
-
 void logging::init(std::string_view program, init_option option) {
-	if (contains_all(option.flags, init_option::flag::use_default_console_logger))
-		register_logger(std::make_unique<terminal_logger>());
+	if (contains_all(option.flags, init_option::flag::use_default_console_logger)) {
+		auto fmt = log_format([](const log_record& r, std::string& out) {
+			if (console::color_enabled())
+				std::format_to(std::back_inserter(out), "{:c}\n", r);
+			else
+				std::format_to(std::back_inserter(out), "{}\n", r);
+		});
+		register_logger(log_sink() | std::move(fmt) | console::stdout_writer());
+	}
 	if (contains_all(option.flags, init_option::flag::use_default_file_logger)) {
 		using namespace std::chrono;
 		auto now = system_clock::now();

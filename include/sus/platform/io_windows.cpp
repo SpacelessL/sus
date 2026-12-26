@@ -82,6 +82,10 @@ void write_stderr(const char* data, size_t size) noexcept {
 	(void)write_all(::GetStdHandle(STD_ERROR_HANDLE), data, size);
 }
 
+void write_stdout(const char* data, size_t size) noexcept {
+	(void)write_all(::GetStdHandle(STD_OUTPUT_HANDLE), data, size);
+}
+
 void sync_handle(native_handle_t handle) noexcept {
 	if (handle_valid(handle))
 		(void)::FlushFileBuffers(handle);

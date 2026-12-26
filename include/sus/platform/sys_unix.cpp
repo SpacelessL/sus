@@ -14,6 +14,10 @@ bool is_stdout_tty() noexcept {
 	return ::isatty(STDOUT_FILENO) != 0;
 }
 
+bool enable_virtual_terminal() noexcept {
+	return is_stdout_tty();
+}
+
 int stdout_width() noexcept {
 	winsize ws{};
 	if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)

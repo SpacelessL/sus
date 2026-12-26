@@ -17,6 +17,15 @@ bool is_stdout_tty() noexcept {
 	return ::_isatty(::_fileno(stdout)) != 0;
 }
 
+bool enable_virtual_terminal() noexcept {
+	HANDLE h = ::GetStdHandle(STD_OUTPUT_HANDLE);
+	if (h == INVALID_HANDLE_VALUE || h == nullptr) return false;
+	DWORD mode = 0;
+	if (!::GetConsoleMode(h, &mode)) return false;
+	(void)::SetConsoleOutputCP(CP_UTF8);
+	return ::SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+}
+
 int stdout_width() noexcept {
 	CONSOLE_SCREEN_BUFFER_INFO csbi{};
 	if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &csbi))

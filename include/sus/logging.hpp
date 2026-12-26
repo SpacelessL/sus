@@ -21,6 +21,7 @@
 #include "enum.hpp"
 #include "time.hpp"
 #include "io.hpp"
+#include "console.hpp"
 
 namespace spaceless {
 

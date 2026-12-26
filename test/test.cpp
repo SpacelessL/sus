@@ -237,6 +237,62 @@ static void test_core_utilities() {
 	CHECK(std::isfinite(pb->value()));
 	pb->set_text("job");
 	CHECK(pb->text() == "job");
+	CHECK(format_bytes(1536) == "1.50 KB");
+	CHECK(format_si(2500) == "2.50k");
+	CHECK(format_duration(std::chrono::duration<double>(125.0), 2, true) == "2m05s");
+
+	console::style st = console::style{}.fg(console::color::cyan).bold();
+	std::string styled_str = std::format("{}", console::styled("hello", st, console::mode::always));
+	CHECK(console::strip_ansi(styled_str) == "hello");
+	CHECK(console::visible_width(styled_str) == 5);
+	CHECK(console::visible_width("├─ ████░") == 8);
+	std::string trunc = console::truncate(styled_str, 3);
+	CHECK(console::strip_ansi(trunc) == "hel");
+	CHECK(trunc.ends_with(console::reset_sgr));
+
+	{
+		console::set_options({ .color = console::mode::never, .unicode = console::mode::always, .live = console::mode::never });
+		auto prog = make_progress("Download", 100.0, { .unit = progress_unit::bytes, .log_on_finish = false });
+		auto sub1 = prog->sub(50.0, "shard-0");
+		auto sub2 = prog->sub(50.0, "shard-1");
+		sub1->set_range(0.0, 50.0);
+		sub2->set_range(0.0, 50.0);
+		sub1->add(25.0);
+		sub2->add(50.0);
+		auto snap = prog->snapshot();
+		CHECK(snap.value == 75.0 && snap.children.size() == 2);
+		std::vector<std::string> rendered;
+		render_progress_snapshot(snap, {}, 100, 0, true, rendered);
+		CHECK(rendered.size() == 3);
+		CHECK(rendered[0].find("Download") != std::string::npos);
+		CHECK(rendered[1].find("shard-0") != std::string::npos);
+		CHECK(rendered[2].find("shard-1") != std::string::npos);
+		sub2->finish();
+		rendered.clear();
+		render_progress_snapshot(prog->snapshot(), {}, 100, 1, true, rendered);
+		CHECK(rendered.size() == 2);
+		prog->pause();
+		CHECK(prog->paused());
+		prog->resume();
+		CHECK(!prog->paused());
+		prog->finish("all done");
+		CHECK(prog->state() == progress_state::finished);
+		CHECK(format_progress_summary(prog->snapshot()).find("finished") != std::string::npos);
+
+		std::vector<int> nums = { 1, 2, 3, 4 };
+		int sum = 0;
+		for (int n : progress_range(nums, "sum", { .log_on_finish = false }))
+			sum += n;
+		CHECK(sum == 10);
+
+		progress_group grp({ .log_on_finish = false });
+		auto g1 = grp.add("task-a", 10.0, { .log_on_finish = false });
+		auto g2 = grp.add_spinner("task-b", { .log_on_finish = false });
+		g1->add(10.0);
+		g2->add(3.0);
+		grp.finish_all();
+		CHECK(g1->done() && g2->done());
+	}
 
 	int r1 = 10, r2 = 20;
 	for (int& r : make_reference_range(r1, r2)) r += 1;

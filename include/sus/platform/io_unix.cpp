@@ -12,11 +12,11 @@ bool handle_valid(native_handle_t handle) noexcept {
 }
 
 native_handle_t open_file_write(const std::filesystem::path& path) noexcept {
-	return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 }
 
 native_handle_t open_file_read(const std::filesystem::path& path) noexcept {
-	return ::open(path.c_str(), O_RDONLY);
+	return ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 }
 
 temp_file create_temp_file(std::string_view prefix, std::string_view suffix) {
@@ -35,6 +35,7 @@ temp_file create_temp_file(std::string_view prefix, std::string_view suffix) {
 		? ::mkstemp(full.data())
 		: ::mkstemps(full.data(), static_cast<int>(suffix.size()));
 	if (fd < 0) return {};
+	(void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
 	return { fd, std::filesystem::path(std::move(full)) };
 }
 

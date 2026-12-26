@@ -320,12 +320,15 @@ public:
 
 	buffered_writer(const buffered_writer&) = delete;
 	buffered_writer& operator = (const buffered_writer&) = delete;
-	buffered_writer(buffered_writer&& rhs) noexcept
+	buffered_writer(buffered_writer&& rhs) noexcept(std::is_lvalue_reference_v<W> || std::is_nothrow_move_constructible_v<W>)
 		: inner_(std::forward<W>(rhs.inner_)), buf_(std::move(rhs.buf_)), pos_(std::exchange(rhs.pos_, 0)) {}
 	buffered_writer& operator = (buffered_writer&&) = delete;
 
 	~buffered_writer() {
-		if (pos_ > 0) (void)flush_buffer();
+		try {
+			if (pos_ > 0) (void)flush_buffer();
+		}
+		catch (...) {}
 	}
 
 	status write(std::span<const std::byte> bytes) {
@@ -381,13 +384,14 @@ public:
 	}
 
 	void emergency_flush() noexcept {
-		if (pos_ > 0) {
-			if (auto h = native_handle(); platform::handle_valid(h))
-				(void)platform::write_all(h, reinterpret_cast<const char*>(buf_.data()), pos_);
-			pos_ = 0;
-		}
 		if constexpr (requires { inner_.emergency_flush(); })
 			inner_.emergency_flush();
+		if (pos_ > 0) {
+			if (auto h = native_handle(); platform::handle_valid(h)) {
+				(void)platform::write_all(h, reinterpret_cast<const char*>(buf_.data()), pos_);
+				pos_ = 0;
+			}
+		}
 	}
 
 	[[nodiscard]] std::span<const std::byte> pending() const noexcept {
@@ -401,7 +405,7 @@ private:
 	status flush_buffer() {
 		if (pos_ == 0) return {};
 		auto r = inner_.write({ buf_.data(), pos_ });
-		pos_ = 0;
+		if (r) pos_ = 0;
 		return r;
 	}
 
@@ -424,7 +428,7 @@ public:
 
 	buffered_reader(const buffered_reader&) = delete;
 	buffered_reader& operator = (const buffered_reader&) = delete;
-	buffered_reader(buffered_reader&& rhs) noexcept
+	buffered_reader(buffered_reader&& rhs) noexcept(std::is_lvalue_reference_v<R> || std::is_nothrow_move_constructible_v<R>)
 		: inner_(std::forward<R>(rhs.inner_))
 		, buf_(std::move(rhs.buf_))
 		, head_(std::exchange(rhs.head_, 0))

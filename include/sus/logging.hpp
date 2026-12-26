@@ -95,19 +95,21 @@ public:
 class log_dispatcher {
 public:
 	struct proxy {
-		proxy(log_dispatcher* d, log_level l) noexcept : dispatcher(d), level(l) {}
+		proxy(std::source_location loc, log_level l, bool active = true) noexcept
+			: loc(std::move(loc)), level(l), active(active) {}
 		proxy(proxy&& rhs) noexcept
-			: dispatcher(std::exchange(rhs.dispatcher, nullptr)), level(rhs.level), message(std::move(rhs.message)) {}
+			: loc(std::move(rhs.loc)), level(rhs.level), active(std::exchange(rhs.active, false)), message(std::move(rhs.message)) {}
 		proxy& operator = (proxy&&) = delete;
-		~proxy() { if (dispatcher) dispatcher->dispatch(level, std::move(message)); }
+		~proxy() { if (active) dispatch_record(loc, level, std::move(message)); }
 
-		log_dispatcher* dispatcher;
+		std::source_location loc;
 		log_level level;
+		bool active;
 		std::string message;
 
 		template<typename ...Args>
 		proxy&& operator () (std::format_string<decltype(detail::format_arg(std::declval<const Args&>()))...> fmt, Args&&... vars) {
-			if (!dispatcher || logging::level() > level) return std::move(*this);
+			if (!active || logging::level() > level) return std::move(*this);
 			std::format_to(std::back_inserter(message), fmt, detail::format_arg(vars)...);
 			return std::move(*this);
 		}
@@ -120,22 +122,22 @@ public:
 	log_dispatcher(std::source_location source_location) noexcept
 		: source_location_(std::move(source_location)) {}
 
-	proxy get_proxy(log_level level) noexcept { return { this, level }; }
+	proxy get_proxy(log_level level) noexcept { return { source_location_, level, true }; }
 
 	template<typename ...Args>
 	void log(log_level level, std::format_string<decltype(detail::format_arg(std::declval<const Args&>()))...> fmt, Args&&... vars) {
 		if (logging::level() > level) return;
-		dispatch(level, std::format(fmt, detail::format_arg(vars)...));
+		dispatch_record(source_location_, level, std::format(fmt, detail::format_arg(vars)...));
 	}
 
 private:
-	void dispatch(log_level level, std::string message) {
+	static void dispatch_record(const std::source_location& loc, log_level level, std::string message) {
 		if (logging::level() > level) return;
 		log_record record;
 		record.level = level;
 		record.time = std::chrono::system_clock::now();
 		record.thread_id = std::this_thread::get_id();
-		record.source_location = source_location_;
+		record.source_location = loc;
 		record.message = std::move(message);
 		logging::log(std::move(record));
 	}
@@ -151,18 +153,18 @@ private:
 
 #define SUS_DETAIL_LOG_IF_IMPL(lvl, cond, ...) \
 for (bool sus_detail_log_ = !(uint8_t(lvl) < SUS_LOG_LEVEL || (lvl) < ::spaceless::logging::level() || !(cond) \
-	|| ![] noexcept { \
+	__VA_OPT__(|| ![] noexcept { \
 		static ::spaceless::time_rate_limited_counter<> log_guard; \
 		return ::spaceless::rate_limit_guard(&log_guard); \
-	}() FOR_EACH(SUS_DETAIL_LOG_ADD_DOT, __VA_ARGS__).tick()); sus_detail_log_; sus_detail_log_ = false) \
+	}() FOR_EACH(SUS_DETAIL_LOG_ADD_DOT, __VA_ARGS__).tick())); sus_detail_log_; sus_detail_log_ = false) \
 	::spaceless::log_dispatcher(std::source_location::current()).get_proxy(lvl)
 
 #define LOG_IF(lvl, cond, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, cond, __VA_ARGS__)
 #define LOG(lvl, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, true, __VA_ARGS__)
 
 #ifdef SUS_DISABLE_DEBUG_MACROS
-#define DLOG_IF(lvl, ...) for (; false; ) ::spaceless::log_dispatcher::proxy(nullptr, ::spaceless::log_level::critical)
-#define DLOG(lvl, ...) for (; false; ) ::spaceless::log_dispatcher::proxy(nullptr, ::spaceless::log_level::critical)
+#define DLOG_IF(lvl, ...) for (; false; ) ::spaceless::log_dispatcher::proxy(std::source_location::current(), ::spaceless::log_level::critical, false)
+#define DLOG(lvl, ...) for (; false; ) ::spaceless::log_dispatcher::proxy(std::source_location::current(), ::spaceless::log_level::critical, false)
 #else
 #define DLOG_IF(lvl, cond, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, cond, __VA_ARGS__)
 #define DLOG(lvl, ...) SUS_DETAIL_LOG_IF_IMPL(::spaceless::detail::log_level_##lvl, true, __VA_ARGS__)
@@ -353,7 +355,8 @@ public:
 	}
 
 	~writer_logger() override {
-		(void)writer_.finish();
+		try { (void)writer_.finish(); }
+		catch (...) {}
 		detail::unpublish_emergency_handle(last_handle_);
 	}
 
@@ -376,7 +379,8 @@ public:
 	}
 
 	void flush() noexcept override {
-		(void)writer_.flush();
+		try { (void)writer_.flush(); }
+		catch (...) {}
 		detail::publish_emergency_handle(last_handle_, writer_.native_handle());
 	}
 

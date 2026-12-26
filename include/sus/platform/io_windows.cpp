@@ -18,12 +18,12 @@ bool handle_valid(native_handle_t handle) noexcept {
 }
 
 native_handle_t open_file_write(const std::filesystem::path& path) noexcept {
-	HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 	return h == INVALID_HANDLE_VALUE ? invalid_handle : h;
 }
 
 native_handle_t open_file_read(const std::filesystem::path& path) noexcept {
-	HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	return h == INVALID_HANDLE_VALUE ? invalid_handle : h;
 }
 
@@ -70,8 +70,11 @@ intptr_t read_some(native_handle_t handle, char* dst, size_t size) noexcept {
 	if (!handle_valid(handle)) return -1;
 	DWORD chunk = size > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<DWORD>(size);
 	DWORD got = 0;
-	if (!::ReadFile(handle, dst, chunk, &got, nullptr))
+	if (!::ReadFile(handle, dst, chunk, &got, nullptr)) {
+		if (::GetLastError() == ERROR_BROKEN_PIPE)
+			return 0;
 		return -1;
+	}
 	return static_cast<intptr_t>(got);
 }
 

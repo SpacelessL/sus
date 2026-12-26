@@ -47,6 +47,7 @@ void sync_handle(native_handle_t handle) noexcept;
 [[nodiscard]] bool is_stdout_tty() noexcept;
 [[nodiscard]] int stdout_width() noexcept;
 [[nodiscard]] std::optional<std::string> get_env(std::string_view name);
+[[nodiscard]] uint64_t current_thread_id() noexcept;
 
 [[nodiscard]] std::tm* gmtime_safe(const time_t* timer) noexcept;
 [[nodiscard]] std::tm* localtime_safe(const time_t* timer) noexcept;
@@ -55,6 +56,7 @@ void enable_coredump() noexcept;
 void install_crash_handler(crash_callback_t callback, bool generate_coredump) noexcept;
 void write_crash_stacktrace(native_handle_t log_handle) noexcept;
 void write_crash_dump(const std::filesystem::path& path, const void* native_info) noexcept;
+[[noreturn]] void park_crashing_thread() noexcept;
 [[noreturn]] void abort_process(bool allow_coredump) noexcept;
 
 }

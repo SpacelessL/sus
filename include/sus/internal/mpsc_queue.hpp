@@ -13,9 +13,10 @@ namespace spaceless {
 
 template<typename T>
 class mpsc_queue {
+	static_assert(std::is_nothrow_move_constructible_v<T>, "mpsc_queue<T> requires nothrow move constructible T");
 public:
 	explicit mpsc_queue(size_t capacity) : capacity_(capacity), mask_(capacity - 1), slots_(std::make_unique<Slot[]>(capacity)) {
-		ASSERT(capacity && (capacity & mask_) == 0, "Capacity must be a power of 2", capacity, mask_);
+		ASSERT(capacity >= size_t(2) && (capacity & mask_) == 0, "Capacity must be a power of 2 >= 2", capacity, mask_);
 
 		for (size_t i = 0; i < capacity; ++i)
 			slots_[i].sequence.store(i, std::memory_order_relaxed);
@@ -30,13 +31,21 @@ public:
 
 	template<typename ...Args>
 	void enqueue(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
-		size_t pos = tail_.fetch_add(1, std::memory_order_relaxed), seq;
-		Slot& slot = slots_[pos & mask_];
-
-		while ((seq = slot.sequence.load(std::memory_order_acquire)) != pos)
-			slot.sequence.wait(seq, std::memory_order_acquire);
-
-		slot.emplace(pos + 1, std::forward<Args>(args)...);
+		if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
+			size_t pos = tail_.fetch_add(1, std::memory_order_relaxed), seq;
+			Slot& slot = slots_[pos & mask_];
+			while ((seq = slot.sequence.load(std::memory_order_acquire)) != pos)
+				slot.sequence.wait(seq, std::memory_order_acquire);
+			slot.emplace(pos + 1, std::forward<Args>(args)...);
+		}
+		else {
+			T tmp(std::forward<Args>(args)...);
+			size_t pos = tail_.fetch_add(1, std::memory_order_relaxed), seq;
+			Slot& slot = slots_[pos & mask_];
+			while ((seq = slot.sequence.load(std::memory_order_acquire)) != pos)
+				slot.sequence.wait(seq, std::memory_order_acquire);
+			slot.emplace(pos + 1, std::move(tmp));
+		}
 	}
 
 	std::optional<T> try_dequeue() noexcept(std::is_nothrow_move_constructible_v<T>) {
@@ -64,7 +73,13 @@ public:
 
 	bool approximate_empty() const noexcept { return !approximate_size(); }
 	bool approximate_full() const noexcept { return approximate_size() >= capacity_; }
-	size_t approximate_size() const noexcept { return tail_.load(std::memory_order_acquire) - head_.load(std::memory_order_acquire); }
+	size_t approximate_size() const noexcept {
+		size_t h = head_.load(std::memory_order_acquire);
+		size_t t = tail_.load(std::memory_order_acquire);
+		return t >= h ? t - h : 0;
+	}
+	size_t head_position() const noexcept { return head_.load(std::memory_order_acquire); }
+	size_t tail_position() const noexcept { return tail_.load(std::memory_order_acquire); }
 	size_t capacity() const noexcept { return capacity_; }
 
 private:

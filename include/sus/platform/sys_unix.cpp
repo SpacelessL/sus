@@ -1,8 +1,12 @@
 #include "../platform.hpp"
 
 #include <cstdlib>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 namespace spaceless::platform {
 
@@ -23,6 +27,18 @@ std::optional<std::string> get_env(std::string_view name) {
 	if (const char* v = std::getenv(key.c_str()))
 		return std::string(v);
 	return std::nullopt;
+}
+
+uint64_t current_thread_id() noexcept {
+#if defined(__linux__)
+	return static_cast<uint64_t>(::syscall(SYS_gettid));
+#elif defined(__APPLE__)
+	uint64_t tid = 0;
+	(void)::pthread_threadid_np(nullptr, &tid);
+	return tid;
+#else
+	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(::pthread_self()));
+#endif
 }
 
 std::tm* gmtime_safe(const time_t* timer) noexcept {

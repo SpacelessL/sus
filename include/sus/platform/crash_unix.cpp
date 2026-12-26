@@ -3,7 +3,6 @@
 #include <atomic>
 #include <csignal>
 #include <cstdlib>
-#include <vector>
 #include <sys/resource.h>
 #include <unistd.h>
 #if defined(__GLIBC__) || defined(__APPLE__)
@@ -14,7 +13,7 @@ namespace spaceless::platform {
 
 namespace {
 
-static std::vector<char> g_alt_stack;
+alignas(16) static std::byte g_alt_stack[65536];
 static std::atomic<crash_callback_t> g_callback = nullptr;
 static std::atomic<bool> g_generate_coredump = true;
 
@@ -39,7 +38,8 @@ static std::string_view signal_name(int sig) noexcept {
 	::_exit(128 + sig);
 }
 
-static void signal_handler(int sig) noexcept {
+static void signal_handler(int sig, siginfo_t*, void*) noexcept {
+	(void)::alarm(5);
 	if (auto cb = g_callback.load(std::memory_order_acquire))
 		cb(crash_context{ signal_name(sig), sig, false, false, nullptr });
 
@@ -62,23 +62,21 @@ void install_crash_handler(crash_callback_t callback, bool generate_coredump) no
 	g_callback.store(callback, std::memory_order_release);
 	g_generate_coredump.store(generate_coredump, std::memory_order_release);
 
-	try {
-		if (g_alt_stack.empty()) {
-			size_t stack_size = static_cast<size_t>(SIGSTKSZ) < 65536 ? 65536 : static_cast<size_t>(SIGSTKSZ);
-			g_alt_stack.resize(stack_size);
-			stack_t ss{};
-			ss.ss_sp = g_alt_stack.data();
-			ss.ss_size = g_alt_stack.size();
-			ss.ss_flags = 0;
-			(void)::sigaltstack(&ss, nullptr);
-		}
-	}
-	catch (...) {}
+#if defined(__GLIBC__) || defined(__APPLE__)
+	void* warm[4];
+	(void)::backtrace(warm, 4);
+#endif
+
+	stack_t ss{};
+	ss.ss_sp = g_alt_stack;
+	ss.ss_size = sizeof(g_alt_stack);
+	ss.ss_flags = 0;
+	(void)::sigaltstack(&ss, nullptr);
 
 	struct sigaction sa{};
-	sa.sa_handler = &signal_handler;
+	sa.sa_sigaction = &signal_handler;
 	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = SA_ONSTACK;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 
 	constexpr int signals[] = { SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGBUS };
 	for (int sig : signals)
@@ -98,6 +96,11 @@ void write_crash_stacktrace(native_handle_t log_handle) noexcept {
 }
 
 void write_crash_dump(const std::filesystem::path&, const void*) noexcept {}
+
+[[noreturn]] void park_crashing_thread() noexcept {
+	for (;;)
+		(void)::pause();
+}
 
 [[noreturn]] void abort_process(bool allow_coredump) noexcept {
 	if (allow_coredump)

@@ -1,7 +1,8 @@
-#include <filesystem>
 #include <condition_variable>
-#include <mutex>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
 
 #include "logging.hpp"
 
@@ -22,8 +23,6 @@ static void exception_fallback(const char* source, const char* exception, const 
 }
 
 #define SUS_LOGGER_CATCH_EXCEPTIONS(source) \
-	catch (const std::bad_alloc& e) { exception_fallback(source, "bad_alloc", e.what(), record); } \
-	catch (const std::format_error& e) { exception_fallback(source, "format_error", e.what(), record); } \
 	catch (const std::exception& e) { exception_fallback(source, "exception", e.what(), record); } \
 	catch (...) { exception_fallback(source, "unknown_exception", "none", record); }
 
@@ -31,8 +30,9 @@ class logger_manager;
 
 namespace {
 static thread_local bool t_is_logger_thread = false;
+static thread_local bool t_in_sync_log = false;
 static std::atomic_bool g_crashing = false;
-static std::atomic_bool g_shutdown = false;
+static std::atomic_bool g_stopped = false;
 static std::atomic<logger_manager*> g_manager_ptr = nullptr;
 static std::atomic<io::native_handle_t> g_emergency_file = io::invalid_handle;
 
@@ -46,12 +46,20 @@ static const char* level_tag(log_level level) noexcept {
 	default: return "[U] ";
 	}
 }
+
+static void emergency_write_record(const log_record& record) noexcept {
+	logging::emergency_write(level_tag(record.level));
+	logging::emergency_write(record.message);
+	logging::emergency_write("\n");
+}
 }
 
 class logger_manager {
 public:
-	logger_manager() : mpsc_queue_(128) {
-		to_be_logged_.reserve(128);
+	static constexpr size_t kQueueCapacity = 128;
+
+	logger_manager() : mpsc_queue_(kQueueCapacity) {
+		to_be_logged_.reserve(kQueueCapacity);
 		thread_ = std::jthread([&](std::stop_token stop) {
 			t_is_logger_thread = true;
 
@@ -74,7 +82,7 @@ public:
 				}
 			};
 			while (!stop.stop_requested()) {
-				if (g_crashing.load(std::memory_order_acquire)) {
+				if (g_crashing.load(std::memory_order_seq_cst)) {
 					std::this_thread::yield();
 					continue;
 				}
@@ -96,13 +104,26 @@ public:
 	}
 
 	void await_flush() {
-		if (t_is_logger_thread) return;
+		if (t_is_logger_thread || g_crashing.load(std::memory_order_acquire) || g_stopped.load(std::memory_order_acquire))
+			return;
 
+		if (has_sync_loggers_.load(std::memory_order_acquire) && !t_in_sync_log) {
+			std::lock_guard guard(sync_log_mutex_);
+			for (auto&& lg : sync_loggers_)
+				lg->flush();
+		}
+
+		size_t target_pos = mpsc_queue_.tail_position();
 		std::unique_lock lock(flush_cv_mutex_);
-		uint64_t target = flush_requested_.fetch_add(1, std::memory_order_release) + 1;
+		uint64_t target_gen = flush_requested_.fetch_add(1, std::memory_order_release) + 1;
+		if (target_pos > flush_target_pos_.load(std::memory_order_acquire))
+			flush_target_pos_.store(target_pos, std::memory_order_release);
 		flush_cv_.notify_all();
 		flush_cv_.wait(lock, [&] {
-			return flush_done_.load(std::memory_order_acquire) >= target;
+			return g_crashing.load(std::memory_order_acquire)
+				|| g_stopped.load(std::memory_order_acquire)
+				|| (flush_done_.load(std::memory_order_acquire) >= target_gen
+					&& flushed_pos_.load(std::memory_order_acquire) >= target_pos);
 		});
 	}
 
@@ -118,42 +139,60 @@ public:
 	}
 
 	void append(log_record record) noexcept {
-		if (has_sync_loggers_.load(std::memory_order_acquire)) {
+		if (g_crashing.load(std::memory_order_acquire) || g_stopped.load(std::memory_order_acquire)) {
+			emergency_write_record(record);
+			return;
+		}
+		if (has_sync_loggers_.load(std::memory_order_acquire) && !t_in_sync_log) {
+			t_in_sync_log = true;
+			SCOPE_EXIT([] { t_in_sync_log = false; });
 			std::lock_guard guard(sync_log_mutex_);
 			for (auto&& lg : sync_loggers_)
 				if (lg->should_log(record.level))
 					lg->log(record);
 		}
+		if (t_is_logger_thread && mpsc_queue_.approximate_full()) {
+			emergency_write_record(record);
+			return;
+		}
 		mpsc_queue_.enqueue(std::move(record));
 	}
 
 	void emergency_drain() noexcept {
-		g_crashing.store(true, std::memory_order_release);
+		g_crashing.store(true, std::memory_order_seq_cst);
+
 		if (!t_is_logger_thread) {
-			for (int i = 0; i < 10000 && in_send_all_.load(std::memory_order_acquire); ++i)
+			for (int i = 0; i < 10000 && in_worker_io_.load(std::memory_order_seq_cst); ++i)
 				std::this_thread::yield();
 		}
-		if (!in_send_all_.load(std::memory_order_acquire)) {
+		if (!in_worker_io_.load(std::memory_order_seq_cst)) {
 			for (auto&& lg : loggers_)
 				lg->emergency_flush();
+			for (auto&& lg : sync_loggers_)
+				lg->emergency_flush();
 			mpsc_queue_.for_each_pending([](const log_record& record) noexcept {
-				const char* tag = level_tag(record.level);
-				logging::emergency_write(tag);
-				logging::emergency_write(record.message);
-				logging::emergency_write("\n");
+				emergency_write_record(record);
 			});
 		}
 		io::raw_sync(g_emergency_file.load(std::memory_order_acquire));
 	}
 
-	~logger_manager() {
-		g_shutdown.store(true, std::memory_order_release);
-		g_manager_ptr.store(nullptr, std::memory_order_release);
+	void shutdown() noexcept {
+		if (g_stopped.exchange(true, std::memory_order_acq_rel))
+			return;
 		thread_.request_stop();
 		flush_cv_.notify_all();
-		if (thread_.joinable())
+		if (thread_.joinable() && !t_is_logger_thread)
 			thread_.join();
-		flush();
+		if (!g_crashing.load(std::memory_order_acquire)) {
+			flush();
+			if (has_sync_loggers_.load(std::memory_order_acquire)) {
+				std::lock_guard guard(sync_log_mutex_);
+				for (auto&& lg : sync_loggers_)
+					lg->flush();
+			}
+		}
+		flush_cv_.notify_all();
 	}
 
 private:
@@ -163,10 +202,13 @@ private:
 	};
 
 	send_result send_all() noexcept {
-		in_send_all_.store(true, std::memory_order_release);
-		SCOPE_EXIT([&] { in_send_all_.store(false, std::memory_order_release); });
+		in_worker_io_.store(true, std::memory_order_seq_cst);
+		SCOPE_EXIT([&] { in_worker_io_.store(false, std::memory_order_seq_cst); });
+		if (g_crashing.load(std::memory_order_seq_cst))
+			return {};
+
 		send_result res;
-		while (true) {
+		while (to_be_logged_.size() < kQueueCapacity) {
 			auto record = mpsc_queue_.try_dequeue();
 			if (!record) break;
 			if (record->level >= log_level::error)
@@ -176,9 +218,9 @@ private:
 		if (!to_be_logged_.empty()) {
 			std::lock_guard log_guard(log_mutex_);
 			for (auto&& record : to_be_logged_)
-				for (auto&& logger : loggers_)
-					if (logger->should_log(record.level))
-						logger->log(record);
+				for (auto&& lg : loggers_)
+					if (lg->should_log(record.level))
+						lg->log(record);
 			to_be_logged_.clear();
 			res.sent = true;
 		}
@@ -186,19 +228,32 @@ private:
 	}
 
 	[[nodiscard]] bool flush_requested() const noexcept {
-		return flush_requested_.load(std::memory_order_acquire) != flush_done_.load(std::memory_order_acquire);
+		return flush_requested_.load(std::memory_order_acquire) != flush_done_.load(std::memory_order_acquire)
+			|| flushed_pos_.load(std::memory_order_acquire) < flush_target_pos_.load(std::memory_order_acquire);
 	}
 
 	void flush() noexcept {
 		uint64_t requested = flush_requested_.load(std::memory_order_acquire);
-		(void)send_all();
+		size_t target_pos = flush_target_pos_.load(std::memory_order_acquire);
+		while (send_all().sent) {
+			if (g_crashing.load(std::memory_order_seq_cst)) return;
+		}
+		while (!g_crashing.load(std::memory_order_seq_cst) && mpsc_queue_.head_position() < target_pos) {
+			if (!send_all().sent)
+				std::this_thread::yield();
+		}
+		size_t drained_pos = mpsc_queue_.head_position();
 		{
+			in_worker_io_.store(true, std::memory_order_seq_cst);
+			SCOPE_EXIT([&] { in_worker_io_.store(false, std::memory_order_seq_cst); });
+			if (g_crashing.load(std::memory_order_seq_cst)) return;
 			std::lock_guard guard(log_mutex_);
-			for (auto&& logger : loggers_)
-				logger->flush();
+			for (auto&& lg : loggers_)
+				lg->flush();
 		}
 		{
 			std::lock_guard guard(flush_cv_mutex_);
+			flushed_pos_.store(drained_pos, std::memory_order_release);
 			flush_done_.store(requested, std::memory_order_release);
 		}
 		flush_cv_.notify_all();
@@ -208,8 +263,9 @@ private:
 	std::mutex log_mutex_, sync_log_mutex_, flush_cv_mutex_;
 	std::condition_variable flush_cv_;
 	std::atomic_bool has_sync_loggers_ = false;
-	std::atomic_bool in_send_all_ = false;
+	std::atomic_bool in_worker_io_ = false;
 	std::atomic_uint64_t flush_requested_ = 0, flush_done_ = 0;
+	std::atomic_size_t flush_target_pos_ = 0, flushed_pos_ = 0;
 	std::jthread thread_;
 
 	std::vector<log_record> to_be_logged_;
@@ -219,9 +275,16 @@ private:
 
 namespace {
 static logger_manager& get_logger_manager() {
-	static logger_manager g_manager;
-	g_manager_ptr.store(&g_manager, std::memory_order_release);
-	return g_manager;
+	static logger_manager* g_manager = [] {
+		auto* mgr = new logger_manager();
+		g_manager_ptr.store(mgr, std::memory_order_release);
+		(void)std::atexit([] {
+			if (auto* m = g_manager_ptr.load(std::memory_order_acquire))
+				m->shutdown();
+		});
+		return mgr;
+	}();
+	return *g_manager;
 }
 static std::atomic<log_level> g_level = log_level::info;
 }
@@ -259,7 +322,9 @@ void logging::init(std::string_view program, init_option option) {
 		using namespace std::chrono;
 		auto now = system_clock::now();
 		auto ms = duration_cast<milliseconds>(now - floor<seconds>(now)).count();
-		auto filename = std::format("{}_{}.{:03}", program, format_local_time(now), ms);
+		auto base = std::filesystem::path(program).filename().string();
+		if (base.empty()) base = "sus";
+		auto filename = std::format("{}_{}.{:03}", base, format_local_time(now), ms);
 		auto w = io::buffered(64ull << 10) | io::rotating_file_writer(filename);
 		if (!w.valid())
 			LOG(error)("Create file logger {} failed.", filename);
@@ -278,17 +343,20 @@ log_level logging::level() noexcept {
 }
 
 void logging::register_logger(std::unique_ptr<logger> lg) {
-	if (g_shutdown.load(std::memory_order_acquire)) return;
+	if (g_stopped.load(std::memory_order_acquire)) return;
 	get_logger_manager().register_logger(std::move(lg));
 }
 
 void logging::register_sync_logger(std::unique_ptr<logger> lg) {
-	if (g_shutdown.load(std::memory_order_acquire)) return;
+	if (g_stopped.load(std::memory_order_acquire)) return;
 	get_logger_manager().register_sync_logger(std::move(lg));
 }
 
 void logging::log(log_record record) noexcept {
-	if (g_shutdown.load(std::memory_order_acquire)) return;
+	if (g_crashing.load(std::memory_order_acquire) || g_stopped.load(std::memory_order_acquire)) {
+		emergency_write_record(record);
+		return;
+	}
 	get_logger_manager().append(std::move(record));
 }
 
@@ -330,7 +398,7 @@ platform::native_handle_t emergency_file_handle() noexcept {
 void logging::emergency_write(std::string_view message) noexcept {
 	if (message.empty()) return;
 	io::raw_write_stderr(message.data(), message.size());
-	if (auto h = g_emergency_file.load(std::memory_order_acquire); h != io::invalid_handle)
+	if (auto h = g_emergency_file.load(std::memory_order_acquire); platform::handle_valid(h))
 		(void)io::raw_write_all(h, message.data(), message.size());
 }
 

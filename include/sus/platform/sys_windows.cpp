@@ -37,6 +37,10 @@ std::optional<std::string> get_env(std::string_view name) {
 	return std::nullopt;
 }
 
+uint64_t current_thread_id() noexcept {
+	return static_cast<uint64_t>(::GetCurrentThreadId());
+}
+
 std::tm* gmtime_safe(const time_t* timer) noexcept {
 	thread_local std::tm ret;
 	return ::gmtime_s(&ret, timer) ? nullptr : &ret;

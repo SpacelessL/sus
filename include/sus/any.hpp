@@ -21,43 +21,6 @@ namespace spaceless {
 
 namespace detail {
 
-class byte_writer_ref {
-public:
-	template<io::ByteWriter W>
-	explicit byte_writer_ref(W& w) noexcept
-		: obj_(&w)
-		, write_fn_([](void* p, std::span<const std::byte> d) { return static_cast<W*>(p)->write(d); })
-		, flush_fn_([](void* p) { return static_cast<W*>(p)->flush(); })
-		, finish_fn_([](void* p) { return static_cast<W*>(p)->finish(); }) {}
-
-	io::status write(std::span<const std::byte> data) { return write_fn_(obj_, data); }
-	io::status flush() { return flush_fn_(obj_); }
-	io::status finish() { return finish_fn_(obj_); }
-
-private:
-	void* obj_;
-	io::status (*write_fn_)(void*, std::span<const std::byte>);
-	io::status (*flush_fn_)(void*);
-	io::status (*finish_fn_)(void*);
-};
-
-class byte_reader_ref {
-public:
-	template<io::ByteReader R>
-	explicit byte_reader_ref(R& r) noexcept
-		: obj_(&r)
-		, read_some_fn_([](void* p, std::span<std::byte> b) { return static_cast<R*>(p)->read_some(b); })
-		, read_exact_fn_([](void* p, std::span<std::byte> b) { return static_cast<R*>(p)->read_exact(b); }) {}
-
-	io::result<size_t> read_some(std::span<std::byte> buf) { return read_some_fn_(obj_, buf); }
-	io::status read_exact(std::span<std::byte> buf) { return read_exact_fn_(obj_, buf); }
-
-private:
-	void* obj_;
-	io::result<size_t> (*read_some_fn_)(void*, std::span<std::byte>);
-	io::status (*read_exact_fn_)(void*, std::span<std::byte>);
-};
-
 template<typename T>
 consteval std::string_view any_type_name() {
 	using U = std::remove_cvref_t<T>;
@@ -84,9 +47,9 @@ struct any_vtable {
 	void (*copy)(void* dst, const void* src) = nullptr;
 	bool (*equals)(const void* a, const void* b) = nullptr;
 	void* (*ptr)(void* storage) noexcept = nullptr;
-	ser::status (*encode_binary)(const void* obj, byte_writer_ref& w) = nullptr;
-	ser::status (*encode_json)(const void* obj, byte_writer_ref& w, ser::json_options opt) = nullptr;
-	ser::status (*encode_text)(const void* obj, byte_writer_ref& w, ser::text_options opt) = nullptr;
+	ser::status (*encode_binary)(const void* obj, io::writer_ref& w) = nullptr;
+	ser::status (*encode_json)(const void* obj, io::writer_ref& w, ser::json_options opt) = nullptr;
+	ser::status (*encode_text)(const void* obj, io::writer_ref& w, ser::text_options opt) = nullptr;
 };
 
 struct any_factory {
@@ -94,8 +57,8 @@ struct any_factory {
 	uint64_t type_hash = 0;
 	size_t sbo_size = 0;
 	const any_vtable* vtable = nullptr;
-	ser::status (*decode_binary)(void* storage, size_t sbo_size, byte_reader_ref& r) = nullptr;
-	ser::status (*decode_json)(void* storage, size_t sbo_size, byte_reader_ref& r, ser::json_options opt) = nullptr;
+	ser::status (*decode_binary)(void* storage, size_t sbo_size, io::reader_ref& r) = nullptr;
+	ser::status (*decode_json)(void* storage, size_t sbo_size, io::reader_ref& r, ser::json_options opt) = nullptr;
 };
 
 bool register_any_factory(const any_factory& factory);
@@ -176,9 +139,9 @@ const any_vtable* get_any_vtable() noexcept {
 			else
 				return *reinterpret_cast<T**>(s);
 		},
-		.encode_binary = []() -> ser::status (*)(const void*, byte_writer_ref&) {
+		.encode_binary = []() -> ser::status (*)(const void*, io::writer_ref&) {
 			if constexpr (AnySerializable<T>) {
-				return [](const void* obj, byte_writer_ref& w) {
+				return [](const void* obj, io::writer_ref& w) {
 					ser::binary_encoder enc(w);
 					return ser::serialize(enc, *static_cast<const T*>(obj));
 				};
@@ -186,9 +149,9 @@ const any_vtable* get_any_vtable() noexcept {
 			else
 				return nullptr;
 		}(),
-		.encode_json = []() -> ser::status (*)(const void*, byte_writer_ref&, ser::json_options) {
+		.encode_json = []() -> ser::status (*)(const void*, io::writer_ref&, ser::json_options) {
 			if constexpr (AnySerializable<T>) {
-				return [](const void* obj, byte_writer_ref& w, ser::json_options opt) {
+				return [](const void* obj, io::writer_ref& w, ser::json_options opt) {
 					ser::json_encoder enc(w, opt);
 					return ser::serialize(enc, *static_cast<const T*>(obj));
 				};
@@ -196,9 +159,9 @@ const any_vtable* get_any_vtable() noexcept {
 			else
 				return nullptr;
 		}(),
-		.encode_text = []() -> ser::status (*)(const void*, byte_writer_ref&, ser::text_options) {
+		.encode_text = []() -> ser::status (*)(const void*, io::writer_ref&, ser::text_options) {
 			if constexpr (AnySerializable<T>) {
-				return [](const void* obj, byte_writer_ref& w, ser::text_options opt) {
+				return [](const void* obj, io::writer_ref& w, ser::text_options opt) {
 					ser::text_encoder enc(w, opt);
 					return ser::serialize(enc, *static_cast<const T*>(obj));
 				};
@@ -219,14 +182,14 @@ struct any_registrar {
 				.type_hash = any_type_hash<T>(),
 				.sbo_size = SboSize,
 				.vtable = get_any_vtable<T, SboSize>(),
-				.decode_binary = [](void* storage, size_t, byte_reader_ref& r) -> ser::status {
+				.decode_binary = [](void* storage, size_t, io::reader_ref& r) -> ser::status {
 					ser::binary_decoder dec(r);
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
 					any_construct<T, SboSize>(storage, std::move(val));
 					return {};
 				},
-				.decode_json = [](void* storage, size_t, byte_reader_ref& r, ser::json_options opt) -> ser::status {
+				.decode_json = [](void* storage, size_t, io::reader_ref& r, ser::json_options opt) -> ser::status {
 					ser::json_decoder dec(r, opt);
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
@@ -407,7 +370,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 		if (auto r = enc.write_bool(true); !r) return r;
 		if (auto r = enc.write_int(vt->type_hash); !r) return r;
 		io::buffer_writer tmp(64);
-		spaceless::detail::byte_writer_ref ref(tmp);
+		io::writer_ref ref(tmp);
 		if (auto r = vt->encode_binary(a.raw_ptr(), ref); !r) return r;
 		return enc.write_bytes(tmp.data());
 	}
@@ -429,7 +392,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 			if (!f->vtable || !f->vtable->copy)
 				return std::unexpected(errc::unknown_type);
 		io::span_reader sr(payload);
-		spaceless::detail::byte_reader_ref ref(sr);
+		io::reader_ref ref(sr);
 		if (auto r = f->decode_binary(a.raw_storage(), SboSize, ref); !r) return r;
 		a.adopt(f->vtable);
 		return {};
@@ -446,7 +409,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 		if (auto r = enc.write_string(vt->type_name); !r) return r;
 		if (auto r = enc.write_raw(",\"$value\":"); !r) return r;
 		io::string_writer tmp(64);
-		spaceless::detail::byte_writer_ref ref(tmp);
+		io::writer_ref ref(tmp);
 		if (auto r = vt->encode_json(a.raw_ptr(), ref, {}); !r) return r;
 		if (auto r = enc.write_raw(tmp.str()); !r) return r;
 		return enc.write_char('}');
@@ -465,7 +428,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 			if (!f->vtable || !f->vtable->copy)
 				return std::unexpected(errc::unknown_type);
 		io::span_reader sr(env->second);
-		spaceless::detail::byte_reader_ref ref(sr);
+		io::reader_ref ref(sr);
 		if (auto r = f->decode_json(a.raw_storage(), SboSize, ref, dec.options()); !r) return r;
 		a.adopt(f->vtable);
 		return {};
@@ -482,7 +445,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 			return enc.write_raw(">");
 		}
 		io::string_writer tmp(64);
-		spaceless::detail::byte_writer_ref ref(tmp);
+		io::writer_ref ref(tmp);
 		if (auto r = vt->encode_text(a.raw_ptr(), ref, {}); !r) return r;
 		return enc.write_raw(tmp.str());
 	}
@@ -503,7 +466,7 @@ struct std::formatter<spaceless::basic_any<SboSize, Copyable>> : spaceless::ser:
 		spaceless::ser::text_options opt{};
 		opt.pretty = pretty;
 		spaceless::ser::detail::out_iter_writer w(ctx.out());
-		spaceless::detail::byte_writer_ref ref(w);
+		spaceless::io::writer_ref ref(w);
 		(void)vt->encode_text(a.raw_ptr(), ref, opt);
 		return std::move(w).out();
 	}

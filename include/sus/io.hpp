@@ -6,6 +6,8 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -602,5 +604,239 @@ template<ByteReader R, ByteWriter W>
 [[nodiscard]] inline status write_file(const std::filesystem::path& path, std::string_view text) {
 	return write_file(path, as_bytes(text));
 }
+
+namespace detail {
+
+struct writer_vtable {
+	status (*write)(void*, std::span<const std::byte>);
+	status (*flush)(void*);
+	status (*finish)(void*);
+};
+
+struct reader_vtable {
+	result<size_t> (*read_some)(void*, std::span<std::byte>);
+	status (*read_exact)(void*, std::span<std::byte>);
+};
+
+template<ByteWriter W>
+const writer_vtable* get_writer_vtable() noexcept {
+	static constexpr writer_vtable vt{
+		.write = [](void* p, std::span<const std::byte> d) { return static_cast<W*>(p)->write(d); },
+		.flush = [](void* p) { return static_cast<W*>(p)->flush(); },
+		.finish = [](void* p) { return static_cast<W*>(p)->finish(); },
+	};
+	return &vt;
+}
+
+template<ByteReader R>
+const reader_vtable* get_reader_vtable() noexcept {
+	static constexpr reader_vtable vt{
+		.read_some = [](void* p, std::span<std::byte> b) { return static_cast<R*>(p)->read_some(b); },
+		.read_exact = [](void* p, std::span<std::byte> b) { return static_cast<R*>(p)->read_exact(b); },
+	};
+	return &vt;
+}
+
+template<typename Ops, size_t SboSize = 64>
+class any_stream_storage {
+public:
+	struct vtable {
+		Ops ops;
+		void (*destroy)(void*) noexcept;
+		void (*move)(void*, void*) noexcept;
+		void* (*ptr)(void*) noexcept;
+	};
+
+	template<typename T>
+	static constexpr bool use_sbo_v = sizeof(T) <= SboSize
+		&& alignof(T) <= alignof(std::max_align_t)
+		&& std::is_nothrow_move_constructible_v<T>;
+
+	any_stream_storage() noexcept = default;
+	~any_stream_storage() { reset(); }
+
+	any_stream_storage(const any_stream_storage&) = delete;
+	any_stream_storage& operator = (const any_stream_storage&) = delete;
+
+	any_stream_storage(any_stream_storage&& rhs) noexcept {
+		if (rhs.vt_) {
+			rhs.vt_->move(storage_, rhs.storage_);
+			vt_ = std::exchange(rhs.vt_, nullptr);
+		}
+	}
+
+	any_stream_storage& operator = (any_stream_storage&& rhs) noexcept {
+		if (this != &rhs) {
+			reset();
+			if (rhs.vt_) {
+				rhs.vt_->move(storage_, rhs.storage_);
+				vt_ = std::exchange(rhs.vt_, nullptr);
+			}
+		}
+		return *this;
+	}
+
+	template<typename T>
+	void emplace(T&& value, Ops ops) {
+		using U = std::decay_t<T>;
+		reset();
+		if constexpr (use_sbo_v<U>)
+			std::construct_at(reinterpret_cast<U*>(storage_), std::forward<T>(value));
+		else
+			*reinterpret_cast<U**>(storage_) = new U(std::forward<T>(value));
+		vt_ = get_vtable<U>(ops);
+	}
+
+	void reset() noexcept {
+		if (vt_) {
+			vt_->destroy(storage_);
+			vt_ = nullptr;
+		}
+	}
+
+	[[nodiscard]] bool has_value() const noexcept { return vt_ != nullptr; }
+	[[nodiscard]] const Ops& ops() const noexcept { return vt_->ops; }
+	[[nodiscard]] void* ptr() noexcept { return vt_ ? vt_->ptr(storage_) : nullptr; }
+
+private:
+	template<typename U>
+	static const vtable* get_vtable(Ops ops) noexcept {
+		static const vtable vt{
+			.ops = ops,
+			.destroy = [](void* s) noexcept {
+				if constexpr (use_sbo_v<U>)
+					std::destroy_at(std::launder(reinterpret_cast<U*>(s)));
+				else {
+					auto** p = reinterpret_cast<U**>(s);
+					delete *p;
+					*p = nullptr;
+				}
+			},
+			.move = [](void* dst, void* src) noexcept {
+				if constexpr (use_sbo_v<U>) {
+					auto* sp = std::launder(reinterpret_cast<U*>(src));
+					std::construct_at(reinterpret_cast<U*>(dst), std::move(*sp));
+					std::destroy_at(sp);
+				}
+				else {
+					auto** dp = reinterpret_cast<U**>(dst);
+					auto** sp = reinterpret_cast<U**>(src);
+					*dp = *sp;
+					*sp = nullptr;
+				}
+			},
+			.ptr = [](void* s) noexcept -> void* {
+				if constexpr (use_sbo_v<U>)
+					return std::launder(reinterpret_cast<U*>(s));
+				else
+					return *reinterpret_cast<U**>(s);
+			},
+		};
+		return &vt;
+	}
+
+	alignas(std::max_align_t) std::byte storage_[SboSize]{};
+	const vtable* vt_ = nullptr;
+};
+
+}
+
+class writer_ref {
+public:
+	template<ByteWriter W>
+	requires (!std::same_as<std::remove_cvref_t<W>, writer_ref>)
+	writer_ref(W& w) noexcept
+		: obj_(&w), vt_(detail::get_writer_vtable<std::remove_reference_t<W>>()) {}
+
+	status write(std::span<const std::byte> data) { return vt_->write(obj_, data); }
+	status write(std::string_view sv) { return write(as_bytes(sv)); }
+	status flush() { return vt_->flush(obj_); }
+	status finish() { return vt_->finish(obj_); }
+
+private:
+	void* obj_;
+	const detail::writer_vtable* vt_;
+};
+
+class reader_ref {
+public:
+	template<ByteReader R>
+	requires (!std::same_as<std::remove_cvref_t<R>, reader_ref>)
+	reader_ref(R& r) noexcept
+		: obj_(&r), vt_(detail::get_reader_vtable<std::remove_reference_t<R>>()) {}
+
+	result<size_t> read_some(std::span<std::byte> buf) { return vt_->read_some(obj_, buf); }
+	status read_exact(std::span<std::byte> buf) { return vt_->read_exact(obj_, buf); }
+
+private:
+	void* obj_;
+	const detail::reader_vtable* vt_;
+};
+
+class any_writer {
+public:
+	any_writer() noexcept = default;
+	any_writer(any_writer&&) noexcept = default;
+	any_writer& operator = (any_writer&&) noexcept = default;
+
+	template<typename W, typename U = std::decay_t<W>>
+	requires (!std::same_as<U, any_writer> && ByteWriter<U> && std::move_constructible<U>)
+	any_writer(W&& writer) {
+		storage_.emplace(std::forward<W>(writer), *detail::get_writer_vtable<U>());
+	}
+
+	void reset() noexcept { storage_.reset(); }
+	[[nodiscard]] bool has_value() const noexcept { return storage_.has_value(); }
+	[[nodiscard]] explicit operator bool () const noexcept { return has_value(); }
+
+	status write(std::span<const std::byte> data) {
+		if (!storage_.has_value()) return std::unexpected(errc::invalid_state);
+		return storage_.ops().write(storage_.ptr(), data);
+	}
+	status write(std::string_view sv) { return write(as_bytes(sv)); }
+
+	status flush() {
+		if (!storage_.has_value()) return std::unexpected(errc::invalid_state);
+		return storage_.ops().flush(storage_.ptr());
+	}
+
+	status finish() {
+		if (!storage_.has_value()) return std::unexpected(errc::invalid_state);
+		return storage_.ops().finish(storage_.ptr());
+	}
+
+private:
+	detail::any_stream_storage<detail::writer_vtable> storage_;
+};
+
+class any_reader {
+public:
+	any_reader() noexcept = default;
+	any_reader(any_reader&&) noexcept = default;
+	any_reader& operator = (any_reader&&) noexcept = default;
+
+	template<typename R, typename U = std::decay_t<R>>
+	requires (!std::same_as<U, any_reader> && ByteReader<U> && std::move_constructible<U>)
+	any_reader(R&& reader) {
+		storage_.emplace(std::forward<R>(reader), *detail::get_reader_vtable<U>());
+	}
+
+	void reset() noexcept { storage_.reset(); }
+	[[nodiscard]] bool has_value() const noexcept { return storage_.has_value(); }
+	[[nodiscard]] explicit operator bool () const noexcept { return has_value(); }
+
+	result<size_t> read_some(std::span<std::byte> buf) {
+		if (!storage_.has_value()) return std::unexpected(errc::invalid_state);
+		return storage_.ops().read_some(storage_.ptr(), buf);
+	}
+
+	status read_exact(std::span<std::byte> buf) {
+		if (!storage_.has_value()) return std::unexpected(errc::invalid_state);
+		return storage_.ops().read_exact(storage_.ptr(), buf);
+	}
+
+private:
+	detail::any_stream_storage<detail::reader_vtable> storage_;
+};
 
 }

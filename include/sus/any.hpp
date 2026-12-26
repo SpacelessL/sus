@@ -46,13 +46,16 @@ public:
 	template<io::ByteReader R>
 	explicit byte_reader_ref(R& r) noexcept
 		: obj_(&r)
-		, read_fn_([](void* p, std::span<std::byte> b) { return static_cast<R*>(p)->read_exact(b); }) {}
+		, read_some_fn_([](void* p, std::span<std::byte> b) { return static_cast<R*>(p)->read_some(b); })
+		, read_exact_fn_([](void* p, std::span<std::byte> b) { return static_cast<R*>(p)->read_exact(b); }) {}
 
-	io::status read_exact(std::span<std::byte> buf) { return read_fn_(obj_, buf); }
+	io::result<size_t> read_some(std::span<std::byte> buf) { return read_some_fn_(obj_, buf); }
+	io::status read_exact(std::span<std::byte> buf) { return read_exact_fn_(obj_, buf); }
 
 private:
 	void* obj_;
-	io::status (*read_fn_)(void*, std::span<std::byte>);
+	io::result<size_t> (*read_some_fn_)(void*, std::span<std::byte>);
+	io::status (*read_exact_fn_)(void*, std::span<std::byte>);
 };
 
 template<typename T>

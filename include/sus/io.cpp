@@ -95,19 +95,18 @@ void file_reader::close() noexcept {
 	handle_ = invalid_handle;
 }
 
+result<size_t> file_reader::read_some(std::span<std::byte> buf) noexcept {
+	if (!valid()) return std::unexpected(errc::invalid_state);
+	if (buf.empty()) return size_t(0);
+	intptr_t got = platform::read_some(handle_, reinterpret_cast<char*>(buf.data()), buf.size());
+	if (got < 0) return std::unexpected(errc::io_error);
+	bytes_read_ += static_cast<uint64_t>(got);
+	return static_cast<size_t>(got);
+}
+
 status file_reader::read_exact(std::span<std::byte> buf) noexcept {
 	if (!valid()) return std::unexpected(errc::invalid_state);
-	auto* dst = reinterpret_cast<char*>(buf.data());
-	size_t remaining = buf.size();
-	while (remaining > 0) {
-		intptr_t got = platform::read_some(handle_, dst, remaining);
-		if (got < 0) return std::unexpected(errc::io_error);
-		if (got == 0) return std::unexpected(errc::eof);
-		dst += got;
-		remaining -= static_cast<size_t>(got);
-		bytes_read_ += static_cast<uint64_t>(got);
-	}
-	return {};
+	return read_exact_from(*this, buf);
 }
 
 rotating_file_writer::rotating_file_writer(std::filesystem::path prefix, size_t max_file_size, std::string suffix)

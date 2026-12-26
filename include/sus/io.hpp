@@ -44,6 +44,7 @@ concept BufferedByteWriter = ByteWriter<S> && requires(std::remove_reference_t<S
 
 template<typename S>
 concept ByteReader = requires(std::remove_reference_t<S>& s, std::span<std::byte> buf) {
+	{ s.read_some(buf) } -> std::same_as<result<size_t>>;
 	{ s.read_exact(buf) } -> std::same_as<status>;
 };
 
@@ -55,6 +56,17 @@ concept ContiguousByteReader = ByteReader<S> && requires(std::remove_reference_t
 
 inline std::span<const std::byte> as_bytes(std::string_view sv) noexcept {
 	return { reinterpret_cast<const std::byte*>(sv.data()), sv.size() };
+}
+
+template<typename R>
+inline status read_exact_from(R& r, std::span<std::byte> buf) {
+	while (!buf.empty()) {
+		auto got = r.read_some(buf);
+		if (!got) return std::unexpected(got.error());
+		if (*got == 0) return std::unexpected(errc::eof);
+		buf = buf.subspan(*got);
+	}
+	return {};
 }
 
 class buffer_writer {
@@ -134,6 +146,15 @@ class span_reader {
 public:
 	explicit span_reader(std::span<const std::byte> data) noexcept : data_(data) {}
 	explicit span_reader(std::string_view sv) noexcept : data_(as_bytes(sv)) {}
+
+	result<size_t> read_some(std::span<std::byte> buf) noexcept {
+		size_t n = buf.size() < remaining() ? buf.size() : remaining();
+		if (n > 0) {
+			std::memcpy(buf.data(), data_.data() + pos_, n);
+			pos_ += n;
+		}
+		return n;
+	}
 
 	status read_exact(std::span<std::byte> buf) noexcept {
 		if (remaining() < buf.size())
@@ -220,11 +241,19 @@ public:
 	file_reader(file_reader&& rhs) noexcept;
 	file_reader& operator = (file_reader&& rhs) noexcept;
 
+	[[nodiscard]] static file_reader adopt(native_handle_t handle) noexcept {
+		file_reader r;
+		r.handle_ = handle;
+		return r;
+	}
+
 	bool open(const std::filesystem::path& path) noexcept;
 	void close() noexcept;
 	[[nodiscard]] bool valid() const noexcept;
+	[[nodiscard]] native_handle_t native_handle() const noexcept { return handle_; }
 	[[nodiscard]] uint64_t bytes_read() const noexcept { return bytes_read_; }
 
+	result<size_t> read_some(std::span<std::byte> buf) noexcept;
 	status read_exact(std::span<std::byte> buf) noexcept;
 
 private:
@@ -347,6 +376,96 @@ template<typename W>
 requires ByteWriter<std::remove_reference_t<W>>
 buffered_writer(W&&, size_t = 64ull << 10) -> buffered_writer<stored_stream_t<W>>;
 
+template<typename R>
+requires ByteReader<std::remove_reference_t<R>>
+class buffered_reader {
+	static_assert(!std::is_rvalue_reference_v<R>, "buffered_reader cannot store an rvalue reference");
+public:
+	explicit buffered_reader(R&& inner, size_t capacity = 64ull << 10)
+		: inner_(std::forward<R>(inner)), buf_(capacity > 0 ? capacity : 4096) {}
+
+	buffered_reader(const buffered_reader&) = delete;
+	buffered_reader& operator = (const buffered_reader&) = delete;
+	buffered_reader(buffered_reader&& rhs) noexcept
+		: inner_(std::forward<R>(rhs.inner_))
+		, buf_(std::move(rhs.buf_))
+		, head_(std::exchange(rhs.head_, 0))
+		, tail_(std::exchange(rhs.tail_, 0)) {}
+	buffered_reader& operator = (buffered_reader&&) = delete;
+
+	result<size_t> read_some(std::span<std::byte> dst) {
+		if (dst.empty()) return size_t(0);
+		if (size_t avail = available(); avail > 0) {
+			size_t n = dst.size() < avail ? dst.size() : avail;
+			std::memcpy(dst.data(), buf_.data() + head_, n);
+			head_ += n;
+			return n;
+		}
+		if (dst.size() >= buf_.size())
+			return inner_.read_some(dst);
+		auto got = inner_.read_some(buf_);
+		if (!got) return std::unexpected(got.error());
+		head_ = 0;
+		tail_ = *got;
+		size_t n = dst.size() < tail_ ? dst.size() : tail_;
+		if (n > 0) {
+			std::memcpy(dst.data(), buf_.data(), n);
+			head_ = n;
+		}
+		return n;
+	}
+
+	status read_exact(std::span<std::byte> dst) {
+		if (dst.size() <= available()) {
+			if (!dst.empty()) {
+				std::memcpy(dst.data(), buf_.data() + head_, dst.size());
+				head_ += dst.size();
+			}
+			return {};
+		}
+		return read_exact_from(*this, dst);
+	}
+
+	result<const std::byte*> peek(size_t n) {
+		if (available() >= n)
+			return buf_.data() + head_;
+		size_t avail = available();
+		if (head_ > 0) {
+			if (avail > 0)
+				std::memmove(buf_.data(), buf_.data() + head_, avail);
+			head_ = 0;
+			tail_ = avail;
+		}
+		if (n > buf_.size())
+			buf_.resize(n);
+		while (tail_ < n) {
+			auto got = inner_.read_some({ buf_.data() + tail_, buf_.size() - tail_ });
+			if (!got) return std::unexpected(got.error());
+			if (*got == 0) return std::unexpected(errc::eof);
+			tail_ += *got;
+		}
+		return buf_.data();
+	}
+
+	void consume(size_t n) noexcept {
+		head_ += n;
+	}
+
+	[[nodiscard]] size_t available() const noexcept { return tail_ - head_; }
+	[[nodiscard]] auto& inner() noexcept { return inner_; }
+	[[nodiscard]] const auto& inner() const noexcept { return inner_; }
+
+private:
+	R inner_;
+	std::vector<std::byte> buf_;
+	size_t head_ = 0;
+	size_t tail_ = 0;
+};
+
+template<typename R>
+requires ByteReader<std::remove_reference_t<R>>
+buffered_reader(R&&, size_t = 64ull << 10) -> buffered_reader<stored_stream_t<R>>;
+
 template<typename Fn>
 struct adaptor {
 	Fn fn;
@@ -385,9 +504,103 @@ template<ByteReader R, typename Fn>
 }
 
 [[nodiscard]] inline auto buffered(size_t capacity = 64ull << 10) noexcept {
-	return make_adaptor([capacity](auto&& w) {
-		return buffered_writer<stored_stream_t<decltype(w)>>(std::forward<decltype(w)>(w), capacity);
+	return make_adaptor([capacity](auto&& s) {
+		using S = stored_stream_t<decltype(s)>;
+		if constexpr (ByteWriter<S>)
+			return buffered_writer<S>(std::forward<decltype(s)>(s), capacity);
+		else if constexpr (ByteReader<S>)
+			return buffered_reader<S>(std::forward<decltype(s)>(s), capacity);
+		else
+			static_assert(false, "io::buffered requires a ByteWriter or ByteReader");
 	});
+}
+
+template<ByteReader R>
+[[nodiscard]] result<std::vector<std::byte>> read_all(R& r, size_t chunk_size = 64ull << 10) {
+	std::vector<std::byte> out;
+	if (chunk_size == 0) chunk_size = 4096;
+	while (true) {
+		size_t old_size = out.size();
+		out.resize(old_size + chunk_size);
+		auto got = r.read_some({ out.data() + old_size, chunk_size });
+		if (!got) return std::unexpected(got.error());
+		out.resize(old_size + *got);
+		if (*got == 0) return out;
+	}
+}
+
+template<ByteReader R>
+[[nodiscard]] result<std::string> read_all_string(R& r, size_t chunk_size = 64ull << 10) {
+	std::string out;
+	if (chunk_size == 0) chunk_size = 4096;
+	while (true) {
+		size_t old_size = out.size();
+		out.resize(old_size + chunk_size);
+		auto got = r.read_some({ reinterpret_cast<std::byte*>(out.data() + old_size), chunk_size });
+		if (!got) return std::unexpected(got.error());
+		out.resize(old_size + *got);
+		if (*got == 0) return out;
+	}
+}
+
+template<ByteReader R>
+[[nodiscard]] result<bool> read_line(R& r, std::string& out) {
+	out.clear();
+	bool any = false;
+	while (true) {
+		std::byte b{};
+		auto got = r.read_some({ &b, 1 });
+		if (!got) return std::unexpected(got.error());
+		if (*got == 0) {
+			if (!any) return false;
+			if (!out.empty() && out.back() == '\r') out.pop_back();
+			return true;
+		}
+		any = true;
+		char c = static_cast<char>(b);
+		if (c == '\n') {
+			if (!out.empty() && out.back() == '\r') out.pop_back();
+			return true;
+		}
+		out.push_back(c);
+	}
+}
+
+template<ByteReader R, ByteWriter W>
+[[nodiscard]] result<uint64_t> copy(R& src, W& dst, size_t chunk_size = 64ull << 10) {
+	std::vector<std::byte> buf(chunk_size > 0 ? chunk_size : 4096);
+	uint64_t total = 0;
+	while (true) {
+		auto got = src.read_some(buf);
+		if (!got) return std::unexpected(got.error());
+		if (*got == 0) return total;
+		if (auto w = dst.write({ buf.data(), *got }); !w)
+			return std::unexpected(w.error());
+		total += *got;
+	}
+}
+
+[[nodiscard]] inline result<std::vector<std::byte>> read_file(const std::filesystem::path& path) {
+	file_reader fr(path);
+	if (!fr.valid()) return std::unexpected(errc::io_error);
+	return read_all(fr);
+}
+
+[[nodiscard]] inline result<std::string> read_file_string(const std::filesystem::path& path) {
+	file_reader fr(path);
+	if (!fr.valid()) return std::unexpected(errc::io_error);
+	return read_all_string(fr);
+}
+
+[[nodiscard]] inline status write_file(const std::filesystem::path& path, std::span<const std::byte> data) {
+	file_writer fw(path);
+	if (!fw.valid()) return std::unexpected(errc::io_error);
+	if (auto r = fw.write(data); !r) return r;
+	return fw.finish();
+}
+
+[[nodiscard]] inline status write_file(const std::filesystem::path& path, std::string_view text) {
+	return write_file(path, as_bytes(text));
 }
 
 }

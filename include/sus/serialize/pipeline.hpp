@@ -185,7 +185,7 @@ struct read_source {
 };
 
 [[nodiscard]] inline auto from_file(const std::filesystem::path& path) {
-	return read_source<io::file_reader>{ io::file_reader(path) };
+	return read_source<io::buffered_reader<io::file_reader>>{ io::buffered_reader(io::file_reader(path)) };
 }
 
 [[nodiscard]] inline auto from_buffer(std::span<const std::byte> data) noexcept {

@@ -39,11 +39,7 @@ namespace detail {
 
 template<typename T>
 consteval bool has_formattable_annotation() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (std::is_class_v<U>)
-		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^formattable_t).empty();
-	else
-		return false;
+	return has_type_annotation<T, formattable_t>();
 }
 
 template<typename T>
@@ -62,54 +58,25 @@ consteval bool is_in_std_namespace() {
 }
 
 template<typename T>
-consteval bool is_text_serializable();
-
-template<typename Tuple, size_t... Is>
-consteval bool is_tuple_text_serializable(std::index_sequence<Is...>) {
-	return (is_text_serializable<std::tuple_element_t<Is, Tuple>>() && ...);
-}
-
-template<typename... Ts>
-consteval bool is_variant_text_serializable(std::variant<Ts...>*) {
-	return (is_text_serializable<Ts>() && ...);
-}
-
-template<typename T>
 consteval bool is_text_serializable() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (std::is_pointer_v<U>)
-		return false;
-	else if constexpr (has_custom_codec<U>())
-		return true;
-	else if constexpr (std::is_same_v<U, bool> || std::is_arithmetic_v<U> || std::is_enum_v<U> || StringLike<U> || ByteVector<U>)
-		return true;
-	else if constexpr (is_optional<U>::value)
-		return is_text_serializable<typename U::value_type>();
-	else if constexpr (is_variant<U>::value)
-		return is_variant_text_serializable(static_cast<U*>(nullptr));
-	else if constexpr (is_std_array<U>::value)
-		return is_text_serializable<typename U::value_type>();
-	else if constexpr (is_pair<U>::value || is_tuple<U>::value)
-		return is_tuple_text_serializable<U>(std::make_index_sequence<std::tuple_size_v<U>>{});
-	else if constexpr (MapLike<U>)
-		return is_text_serializable<typename U::key_type>() && is_text_serializable<typename U::mapped_type>();
-	else if constexpr (SetLike<U> || SequenceContainer<U>)
-		return is_text_serializable<std::ranges::range_value_t<U>>();
-	else if constexpr (ReflectedStruct<U>) {
-		constexpr auto ctx = std::meta::access_context::unchecked();
-		bool ok = true;
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
-			if constexpr (!is_field_skipped(m)) {
-				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
-				if constexpr (!is_text_serializable<FT>())
-					ok = false;
-			}
-		}
-		return ok;
-	}
-	else
-		return false;
+	return is_serializable<T, false>();
 }
+
+struct pretty_formatter_base {
+	bool pretty = false;
+
+	template<class ParseContext>
+	[[nodiscard]] constexpr auto parse(ParseContext& ctx) {
+		auto it = ctx.begin();
+		if (it != ctx.end() && *it == 'p') {
+			pretty = true;
+			++it;
+		}
+		if (it != ctx.end() && *it != '}')
+			throw std::format_error("Invalid format specifier");
+		return it;
+	}
+};
 
 template<typename T>
 concept AutoTextSerializable = std::is_class_v<T>
@@ -334,15 +301,7 @@ public:
 
 private:
 	status write_newline_indent() {
-		if (auto r = write_char('\n'); !r) return r;
-		int spaces = depth_ * opt_.indent;
-		static constexpr std::string_view kSpaces = "                                ";
-		while (spaces > 0) {
-			int n = spaces > 32 ? 32 : spaces;
-			if (auto r = write_raw(kSpaces.substr(0, static_cast<size_t>(n))); !r) return r;
-			spaces -= n;
-		}
-		return {};
+		return detail::write_indent(*this, depth_, opt_.indent);
 	}
 
 	W& writer_;
@@ -395,21 +354,7 @@ struct format_arg_hook<T> {
 }
 
 template<typename T>
-struct std::formatter<spaceless::ser::text_wrapper<T>> {
-	bool pretty = false;
-
-	template<class ParseContext>
-	[[nodiscard]] constexpr auto parse(ParseContext& ctx) {
-		auto it = ctx.begin();
-		if (it != ctx.end() && *it == 'p') {
-			pretty = true;
-			++it;
-		}
-		if (it != ctx.end() && *it != '}')
-			throw std::format_error("Invalid format specifier for ser::as_text");
-		return it;
-	}
-
+struct std::formatter<spaceless::ser::text_wrapper<T>> : spaceless::ser::detail::pretty_formatter_base {
 	template<class FmtContext>
 	auto format(const spaceless::ser::text_wrapper<T>& w, FmtContext& ctx) const {
 		auto opt = w.opt;
@@ -422,21 +367,7 @@ struct std::formatter<spaceless::ser::text_wrapper<T>> {
 };
 
 template<typename T>
-struct std::formatter<spaceless::ser::json_wrapper<T>> {
-	bool pretty = false;
-
-	template<class ParseContext>
-	[[nodiscard]] constexpr auto parse(ParseContext& ctx) {
-		auto it = ctx.begin();
-		if (it != ctx.end() && *it == 'p') {
-			pretty = true;
-			++it;
-		}
-		if (it != ctx.end() && *it != '}')
-			throw std::format_error("Invalid format specifier for ser::as_json");
-		return it;
-	}
-
+struct std::formatter<spaceless::ser::json_wrapper<T>> : spaceless::ser::detail::pretty_formatter_base {
 	template<class FmtContext>
 	auto format(const spaceless::ser::json_wrapper<T>& w, FmtContext& ctx) const {
 		auto opt = w.opt;
@@ -450,21 +381,7 @@ struct std::formatter<spaceless::ser::json_wrapper<T>> {
 
 template<spaceless::ser::TextFormattable T, typename CharT>
 requires std::same_as<CharT, char>
-struct std::formatter<T, CharT> {
-	bool pretty = false;
-
-	template<class ParseContext>
-	[[nodiscard]] constexpr auto parse(ParseContext& ctx) {
-		auto it = ctx.begin();
-		if (it != ctx.end() && *it == 'p') {
-			pretty = true;
-			++it;
-		}
-		if (it != ctx.end() && *it != '}')
-			throw std::format_error("Invalid format specifier for formattable type");
-		return it;
-	}
-
+struct std::formatter<T, CharT> : spaceless::ser::detail::pretty_formatter_base {
 	template<class FmtContext>
 	auto format(const T& value, FmtContext& ctx) const {
 		spaceless::ser::text_options opt{};

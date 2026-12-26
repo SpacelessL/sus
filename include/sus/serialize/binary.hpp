@@ -374,9 +374,9 @@ public:
 		if (idx >= sizeof...(Ts))
 			return fail(errc::invalid_format, "variant index out of range");
 		status res;
-		[&]<size_t... Is>(std::index_sequence<Is...>) {
-			((Is == idx ? (res = read_variant_alt<Is>(var), true) : false) || ...);
-		}(std::make_index_sequence<sizeof...(Ts)>{});
+		detail::dispatch_index<sizeof...(Ts)>(static_cast<size_t>(idx), [&](auto I) {
+			res = read_variant_alt<I.value>(var);
+		});
 		return res;
 	}
 

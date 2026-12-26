@@ -70,7 +70,7 @@ struct log_record {
 class logging {
 public:
 	struct init_option {
-		enum class flag : uint8_t {
+		enum class [[=bit_flags]] flag : uint8_t {
 			none = 0,
 			use_default_console_logger = 1 << 0,
 			use_default_file_logger = 1 << 1,
@@ -90,9 +90,6 @@ public:
 	static void emergency_flush() noexcept;
 	static void emergency_write(std::string_view message) noexcept;
 };
-
-template<>
-struct is_bit_flags<logging::init_option::flag> : std::true_type {};
 
 class log_dispatcher {
 public:

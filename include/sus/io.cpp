@@ -5,22 +5,6 @@
 
 namespace spaceless::io {
 
-bool raw_write_all(native_handle_t handle, const char* data, size_t size) noexcept {
-	return platform::write_all(handle, data, size);
-}
-
-void raw_write_stderr(const char* data, size_t size) noexcept {
-	platform::write_stderr(data, size);
-}
-
-void raw_sync(native_handle_t handle) noexcept {
-	platform::sync_handle(handle);
-}
-
-bool is_stdout_tty() noexcept {
-	return platform::is_stdout_tty();
-}
-
 file_writer::file_writer(const std::filesystem::path& path) {
 	(void)open(path);
 }

@@ -153,6 +153,33 @@ inline std::string to_kebab(std::string_view sv) {
 	return out;
 }
 
+inline std::string join_flag_name(std::string_view prefix, std::string_view name) {
+	auto kebab = to_kebab(name);
+	if (prefix.empty()) return kebab;
+	std::string out;
+	out.reserve(prefix.size() + 1 + kebab.size());
+	out += prefix;
+	out += '.';
+	out += kebab;
+	return out;
+}
+
+inline void pad_column(std::string& left, size_t width = 30) {
+	if (left.size() < width) left.append(width - left.size(), ' ');
+	else left += "  ";
+}
+
+inline std::pair<std::string_view, std::vector<std::string_view>> argv_to_args(int argc, const char* const* argv) {
+	std::string_view prog = argc > 0 && argv && argv[0] ? argv[0] : "app";
+	std::vector<std::string_view> args;
+	if (argc > 1) {
+		args.reserve(static_cast<size_t>(argc - 1));
+		for (int i = 1; i < argc; ++i)
+			args.emplace_back(argv[i]);
+	}
+	return { prog, std::move(args) };
+}
+
 inline bool flag_name_eq(std::string_view a, std::string_view b) noexcept {
 	if (a.size() != b.size()) return false;
 	for (size_t i = 0; i < a.size(); ++i) {
@@ -191,10 +218,6 @@ inline std::string suggest_option(std::string_view bad, const std::vector<std::s
 		}
 	}
 	return best;
-}
-
-inline std::optional<std::string> get_env_var(std::string_view name) {
-	return platform::get_env(name);
 }
 
 template<typename T>
@@ -350,16 +373,10 @@ void collect_option_names(std::string_view prefix, std::vector<std::string>& out
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				std::string sub = prefix.empty()
-					? to_kebab(ser::detail::field_name(m))
-					: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
-				collect_option_names<FT>(sub, out);
+				collect_option_names<FT>(join_flag_name(prefix, ser::detail::field_name(m)), out);
 			}
 			else {
-				std::string full = prefix.empty()
-					? to_kebab(ser::detail::field_name(m))
-					: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
-				out.push_back(std::move(full));
+				out.push_back(join_flag_name(prefix, ser::detail::field_name(m)));
 			}
 		}
 	}
@@ -374,27 +391,21 @@ void format_help_options(const T& defaults, std::string_view prefix, std::string
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				std::string sub = prefix.empty()
-					? to_kebab(ser::detail::field_name(m))
-					: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
-				format_help_options(defaults.[:m:], sub, out);
+				format_help_options(defaults.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), out);
 			}
 			else {
 				constexpr char sh = field_short_name(m);
 				constexpr auto d = field_desc(m);
 				constexpr auto ev = field_env(m);
 				constexpr bool req = field_is_required(m);
-				std::string full = prefix.empty()
-					? to_kebab(ser::detail::field_name(m))
-					: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
+				std::string full = join_flag_name(prefix, ser::detail::field_name(m));
 				std::string left = "  ";
 				if (sh && prefix.empty()) left += std::format("-{}, ", sh);
 				else left += "    ";
 				left += "--" + full;
 				auto hint = scalar_type_hint<FT>();
 				if (!hint.empty()) left += " <" + hint + ">";
-				if (left.size() < 30) left.append(30 - left.size(), ' ');
-				else left += "  ";
+				pad_column(left);
 				out += left;
 				if (!d.empty()) out += d;
 				if (req) out += " [required]";
@@ -418,8 +429,7 @@ void format_subcommands(std::variant<Ts...>*, std::string& out) {
 		auto name = to_kebab(subcommand_name<Ts>());
 		auto d = type_about<Ts>();
 		std::string left = "  " + name;
-		if (left.size() < 30) left.append(30 - left.size(), ' ');
-		else left += "  ";
+		pad_column(left);
 		out += left;
 		out += d;
 		out += '\n';
@@ -457,8 +467,7 @@ std::string build_help(std::string_view program) {
 					out += std::format(" [{}]", name);
 
 				std::string left = "  <" + name + ">";
-				if (left.size() < 30) left.append(30 - left.size(), ' ');
-				else left += "  ";
+				pad_column(left);
 				pos_lines += left;
 				pos_lines += field_desc(m);
 				pos_lines += '\n';
@@ -524,18 +533,12 @@ bool try_apply_long(Obj& obj, std::string_view prefix, std::string_view key, std
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				if (!matched) {
-					std::string sub = prefix.empty()
-						? to_kebab(ser::detail::field_name(m))
-						: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
-					matched = try_apply_long(obj.[:m:], sub, key, eq_val, args, i, negated, seen_flags, out_res);
-				}
+				if (!matched)
+					matched = try_apply_long(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), key, eq_val, args, i, negated, seen_flags, out_res);
 			}
 			else {
 				if (!matched) {
-					std::string full = prefix.empty()
-						? to_kebab(ser::detail::field_name(m))
-						: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
+					std::string full = join_flag_name(prefix, ser::detail::field_name(m));
 					if (flag_name_eq(full, key)) {
 						matched = true;
 						if constexpr (is_bool_field<FT>()) {
@@ -641,23 +644,17 @@ result<> apply_env_and_required(Obj& obj, std::string_view prefix, const std::ve
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				if (res) {
-					std::string sub = prefix.empty()
-						? to_kebab(ser::detail::field_name(m))
-						: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
-					res = apply_env_and_required(obj.[:m:], sub, seen_flags, overlay);
-				}
+				if (res)
+					res = apply_env_and_required(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), seen_flags, overlay);
 			}
 			else {
 				if (res) {
-					std::string full = prefix.empty()
-						? to_kebab(ser::detail::field_name(m))
-						: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
+					std::string full = join_flag_name(prefix, ser::detail::field_name(m));
 					bool seen = std::ranges::find(seen_flags, full) != seen_flags.end();
 					if (!seen) {
 						constexpr auto ev = field_env(m);
 						if (!ev.empty()) {
-							if (auto val = get_env_var(ev)) {
+							if (auto val = platform::get_env(ev)) {
 								res = assign_field_value(obj.[:m:], *val, full);
 								seen = res.has_value();
 							}
@@ -822,10 +819,7 @@ void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::st
 				}, obj.[:m:]);
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				std::string sub = prefix.empty()
-					? to_kebab(ser::detail::field_name(m))
-					: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
-				encode_to_argv(obj.[:m:], sub, out, positionals);
+				encode_to_argv(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), out, positionals);
 			}
 			else if constexpr (field_is_positional(m)) {
 				if constexpr (is_vector<FT>::value) {
@@ -839,9 +833,7 @@ void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::st
 					positionals.push_back(format_scalar(obj.[:m:]));
 			}
 			else {
-				std::string full = prefix.empty()
-					? to_kebab(ser::detail::field_name(m))
-					: std::string(prefix) + "." + to_kebab(ser::detail::field_name(m));
+				std::string full = join_flag_name(prefix, ser::detail::field_name(m));
 				if constexpr (std::is_same_v<FT, bool>) {
 					if (obj.[:m:]) out.push_back("--" + full);
 				}
@@ -892,25 +884,13 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] result<> parse(T& target, int argc, const char* const* argv) {
-	std::string_view prog = argc > 0 && argv && argv[0] ? argv[0] : "app";
-	std::vector<std::string_view> args;
-	if (argc > 1) {
-		args.reserve(static_cast<size_t>(argc - 1));
-		for (int i = 1; i < argc; ++i)
-			args.emplace_back(argv[i]);
-	}
+	auto [prog, args] = detail::argv_to_args(argc, argv);
 	return detail::parse_into(target, args, prog, true);
 }
 
 template<typename T>
 [[nodiscard]] result<T> parse(int argc, const char* const* argv) {
-	std::string_view prog = argc > 0 && argv && argv[0] ? argv[0] : "app";
-	std::vector<std::string_view> args;
-	if (argc > 1) {
-		args.reserve(static_cast<size_t>(argc - 1));
-		for (int i = 1; i < argc; ++i)
-			args.emplace_back(argv[i]);
-	}
+	auto [prog, args] = detail::argv_to_args(argc, argv);
 	T value{};
 	if (auto r = detail::parse_into(value, args, prog, false); !r)
 		return std::unexpected(std::move(r.error()));

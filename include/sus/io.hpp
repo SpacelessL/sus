@@ -161,10 +161,18 @@ private:
 using native_handle_t = platform::native_handle_t;
 inline constexpr native_handle_t invalid_handle = platform::invalid_handle;
 
-bool raw_write_all(native_handle_t handle, const char* data, size_t size) noexcept;
-void raw_write_stderr(const char* data, size_t size) noexcept;
-void raw_sync(native_handle_t handle) noexcept;
-bool is_stdout_tty() noexcept;
+inline bool raw_write_all(native_handle_t handle, const char* data, size_t size) noexcept {
+	return platform::write_all(handle, data, size);
+}
+inline void raw_write_stderr(const char* data, size_t size) noexcept {
+	platform::write_stderr(data, size);
+}
+inline void raw_sync(native_handle_t handle) noexcept {
+	platform::sync_handle(handle);
+}
+inline bool is_stdout_tty() noexcept {
+	return platform::is_stdout_tty();
+}
 
 class file_writer {
 public:

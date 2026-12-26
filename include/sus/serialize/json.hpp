@@ -17,6 +17,7 @@
 #include <variant>
 #include <vector>
 
+#include "../scope_guard.hpp"
 #include "core.hpp"
 
 namespace spaceless::ser {
@@ -253,15 +254,7 @@ public:
 private:
 	status write_newline_indent() {
 		if (!opt_.pretty) return {};
-		if (auto r = write_char('\n'); !r) return r;
-		int spaces = depth_ * opt_.indent;
-		static constexpr std::string_view kSpaces = "                                ";
-		while (spaces > 0) {
-			int n = spaces > 32 ? 32 : spaces;
-			if (auto r = write_raw(kSpaces.substr(0, static_cast<size_t>(n))); !r) return r;
-			spaces -= n;
-		}
-		return {};
+		return detail::write_indent(*this, depth_, opt_.indent);
 	}
 
 	status fail(errc code, std::string msg) {
@@ -393,24 +386,13 @@ public:
 	}
 
 	[[nodiscard]] status read_bytes(std::vector<std::byte>& v) {
-		skip_ws();
-		if (auto r = expect_char('['); !r) return r;
 		v.clear();
-		skip_ws();
-		if (auto c = peek_char(); c && *c == ']') {
-			(void)next_char();
-			return {};
-		}
-		while (true) {
+		return read_array([&] -> status {
 			uint8_t b = 0;
 			if (auto r = read_int(b); !r) return r;
 			v.push_back(static_cast<std::byte>(b));
-			skip_ws();
-			auto c = next_char();
-			if (!c) return std::unexpected(c.error());
-			if (*c == ']') return {};
-			if (*c != ',') return fail(errc::invalid_format, "expected ',' or ']'");
-		}
+			return {};
+		});
 	}
 
 	template<typename T>
@@ -432,7 +414,7 @@ public:
 	template<typename... Ts>
 	[[nodiscard]] status read_variant(std::variant<Ts...>& var) {
 		if (auto r = enter_depth(); !r) return r;
-		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
+		SCOPE_EXIT([&] { --depth_; });
 		skip_ws();
 		if (auto r = expect_char('{'); !r) return r;
 		std::optional<size_t> idx;
@@ -457,9 +439,9 @@ public:
 			else if (key == "value") {
 				if (idx) {
 					status res;
-					[&]<size_t... Is>(std::index_sequence<Is...>) {
-						((Is == *idx ? (res = read_variant_alt<Is>(var), true) : false) || ...);
-					}(std::make_index_sequence<sizeof...(Ts)>{});
+					detail::dispatch_index<sizeof...(Ts)>(*idx, [&](auto I) {
+						res = read_variant_alt<I.value>(var);
+					});
 					if (!res) return res;
 					got_value = true;
 				}
@@ -484,9 +466,9 @@ public:
 			io::span_reader sr(*deferred_value);
 			json_decoder<io::span_reader> sub(sr, opt_);
 			status res;
-			[&]<size_t... Is>(std::index_sequence<Is...>) {
-				((Is == *idx ? (res = sub.template read_variant_alt<Is>(var), true) : false) || ...);
-			}(std::make_index_sequence<sizeof...(Ts)>{});
+			detail::dispatch_index<sizeof...(Ts)>(*idx, [&](auto I) {
+				res = sub.template read_variant_alt<I.value>(var);
+			});
 			if (!res) return fail(res.error(), sub.last_error(res.error()).message);
 			if (auto e = sub.ensure_eof(); !e) return fail(e.error(), "trailing data in variant value");
 			got_value = true;
@@ -499,7 +481,7 @@ public:
 	template<typename T, size_t N>
 	[[nodiscard]] status read_fixed_array(std::array<T, N>& arr) {
 		if (auto r = enter_depth(); !r) return r;
-		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
+		SCOPE_EXIT([&] { --depth_; });
 		skip_ws();
 		if (auto r = expect_char('['); !r) return r;
 		for (size_t i = 0; i < N; ++i) {
@@ -516,7 +498,7 @@ public:
 	template<typename Tuple>
 	[[nodiscard]] status read_tuple(Tuple& t) {
 		if (auto r = enter_depth(); !r) return r;
-		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
+		SCOPE_EXIT([&] { --depth_; });
 		skip_ws();
 		if (auto r = expect_char('['); !r) return r;
 		status res;
@@ -542,11 +524,11 @@ public:
 		using K = typename Map::key_type;
 		using V = typename Map::mapped_type;
 		static_assert(!std::is_same_v<K, std::string_view>, "Cannot deserialize map with non-owning std::string_view key");
-		if (auto r = enter_depth(); !r) return r;
-		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		m.clear();
-		skip_ws();
 		if constexpr (detail::StringLike<K>) {
+			if (auto r = enter_depth(); !r) return r;
+			SCOPE_EXIT([&] { --depth_; });
+			skip_ws();
 			if (auto r = expect_char('{'); !r) return r;
 			skip_ws();
 			if (auto c = peek_char(); c && *c == '}') {
@@ -569,13 +551,7 @@ public:
 			}
 		}
 		else {
-			if (auto r = expect_char('['); !r) return r;
-			skip_ws();
-			if (auto c = peek_char(); c && *c == ']') {
-				(void)next_char();
-				return {};
-			}
-			while (true) {
+			return read_array([&] -> status {
 				skip_ws();
 				if (auto r = expect_char('['); !r) return r;
 				K k{};
@@ -587,12 +563,8 @@ public:
 				skip_ws();
 				if (auto r = expect_char(']'); !r) return r;
 				m.emplace(std::move(k), std::move(v));
-				skip_ws();
-				auto c = next_char();
-				if (!c) return std::unexpected(c.error());
-				if (*c == ']') return {};
-				if (*c != ',') return fail(errc::invalid_format, "expected ',' or ']'");
-			}
+				return {};
+			});
 		}
 	}
 
@@ -600,57 +572,31 @@ public:
 	[[nodiscard]] status read_set(Set& s) {
 		using K = typename Set::key_type;
 		static_assert(!std::is_same_v<K, std::string_view>, "Cannot deserialize set with non-owning std::string_view key");
-		if (auto r = enter_depth(); !r) return r;
-		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		s.clear();
-		skip_ws();
-		if (auto r = expect_char('['); !r) return r;
-		skip_ws();
-		if (auto c = peek_char(); c && *c == ']') {
-			(void)next_char();
-			return {};
-		}
-		while (true) {
+		return read_array([&] -> status {
 			K elem{};
 			if (auto r = deserialize(*this, elem); !r) return r;
 			s.emplace(std::move(elem));
-			skip_ws();
-			auto c = next_char();
-			if (!c) return std::unexpected(c.error());
-			if (*c == ']') return {};
-			if (*c != ',') return fail(errc::invalid_format, "expected ',' or ']'");
-		}
+			return {};
+		});
 	}
 
 	template<typename Seq>
 	[[nodiscard]] status read_sequence(Seq& seq) {
 		using E = std::ranges::range_value_t<Seq>;
-		if (auto r = enter_depth(); !r) return r;
-		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
 		seq.clear();
-		skip_ws();
-		if (auto r = expect_char('['); !r) return r;
-		skip_ws();
-		if (auto c = peek_char(); c && *c == ']') {
-			(void)next_char();
-			return {};
-		}
-		while (true) {
+		return read_array([&] -> status {
 			E elem{};
 			if (auto r = deserialize(*this, elem); !r) return r;
 			seq.push_back(std::move(elem));
-			skip_ws();
-			auto c = next_char();
-			if (!c) return std::unexpected(c.error());
-			if (*c == ']') return {};
-			if (*c != ',') return fail(errc::invalid_format, "expected ',' or ']'");
-		}
+			return {};
+		});
 	}
 
 	template<typename T>
 	[[nodiscard]] status read_struct(T& obj) {
 		if (auto r = enter_depth(); !r) return r;
-		struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
+		SCOPE_EXIT([&] { --depth_; });
 		skip_ws();
 		if (auto r = expect_char('{'); !r) return r;
 		constexpr size_t N = field_count<T>();
@@ -775,6 +721,27 @@ private:
 			return fail(errc::limit_exceeded, "maximum JSON nesting depth exceeded");
 		}
 		return {};
+	}
+
+	template<typename Fn>
+	status read_array(Fn&& on_elem) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		skip_ws();
+		if (auto r = expect_char('['); !r) return r;
+		skip_ws();
+		if (auto c = peek_char(); c && *c == ']') {
+			(void)next_char();
+			return {};
+		}
+		while (true) {
+			if (auto r = on_elem(); !r) return r;
+			skip_ws();
+			auto c = next_char();
+			if (!c) return std::unexpected(c.error());
+			if (*c == ']') return {};
+			if (*c != ',') return fail(errc::invalid_format, "expected ',' or ']'");
+		}
 	}
 
 	std::expected<char, errc> peek_char() {
@@ -948,7 +915,7 @@ private:
 		}
 		case '{': {
 			if (auto r = enter_depth(); !r) return r;
-			struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
+			SCOPE_EXIT([&] { --depth_; });
 			(void)next_char();
 			skip_ws();
 			if (auto p = peek_char(); p && *p == '}') { (void)next_char(); return {}; }
@@ -965,21 +932,8 @@ private:
 				if (*sep != ',') return fail(errc::invalid_format, "expected ',' or '}'");
 			}
 		}
-		case '[': {
-			if (auto r = enter_depth(); !r) return r;
-			struct depth_guard { int& d; ~depth_guard() { --d; } } dg{ depth_ };
-			(void)next_char();
-			skip_ws();
-			if (auto p = peek_char(); p && *p == ']') { (void)next_char(); return {}; }
-			while (true) {
-				if (auto r = skip_value(); !r) return r;
-				skip_ws();
-				auto sep = next_char();
-				if (!sep) return std::unexpected(sep.error());
-				if (*sep == ']') return {};
-				if (*sep != ',') return fail(errc::invalid_format, "expected ',' or ']'");
-			}
-		}
+		case '[':
+			return read_array([&] { return skip_value(); });
 		case 't': return expect_literal("true");
 		case 'f': return expect_literal("false");
 		case 'n': return expect_literal("null");

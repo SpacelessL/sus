@@ -144,13 +144,18 @@ concept BuiltinType = std::is_same_v<std::remove_cvref_t<T>, bool>
 	|| SetLike<T>
 	|| SequenceContainer<T>;
 
-template<typename T>
-consteval bool has_serializable_annotation() {
+template<typename T, typename Ann>
+consteval bool has_type_annotation() {
 	using U = std::remove_cvref_t<T>;
-	if constexpr (std::is_class_v<U>)
-		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^serializable_t).empty();
+	if constexpr (std::is_class_v<U> || std::is_enum_v<U>)
+		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^Ann).empty();
 	else
 		return false;
+}
+
+template<typename T>
+consteval bool has_serializable_annotation() {
+	return has_type_annotation<T, serializable_t>();
 }
 
 template<typename T>
@@ -192,6 +197,21 @@ template<typename T>
 concept HasCodecToWire = requires(const T& v) {
 	codec<T>::to_wire(v);
 };
+
+template<typename T>
+struct codec_wire_type {
+	using raw = std::remove_cvref_t<decltype(codec<T>::to_wire(std::declval<const T&>()))>;
+	static consteval auto resolve() {
+		if constexpr (requires { typename raw::value_type; raw{}.error(); })
+			return std::type_identity<typename raw::value_type>{};
+		else
+			return std::type_identity<raw>{};
+	}
+	using type = typename decltype(resolve())::type;
+};
+
+template<typename T>
+using codec_wire_type_t = typename codec_wire_type<T>::type;
 
 template<typename T>
 concept HasCodecFromWire = requires {
@@ -249,6 +269,78 @@ inline constexpr errc from_io_errc(io::errc e) noexcept {
 	case io::errc::eof: return errc::eof;
 	default: return errc::io_error;
 	}
+}
+
+template<size_t N, typename Fn>
+constexpr void dispatch_index(size_t idx, Fn&& fn) {
+	[&]<size_t... Is>(std::index_sequence<Is...>) {
+		((Is == idx ? (fn(std::integral_constant<size_t, Is>{}), true) : false) || ...);
+	}(std::make_index_sequence<N>{});
+}
+
+template<typename Enc>
+status write_indent(Enc& enc, int depth, int indent) {
+	if (auto r = enc.write_char('\n'); !r) return r;
+	int spaces = depth * indent;
+	static constexpr std::string_view kSpaces = "                                ";
+	while (spaces > 0) {
+		int n = spaces > 32 ? 32 : spaces;
+		if (auto r = enc.write_raw(kSpaces.substr(0, static_cast<size_t>(n))); !r) return r;
+		spaces -= n;
+	}
+	return {};
+}
+
+template<typename T, bool RequireDeserializable>
+consteval bool is_serializable();
+
+template<typename Tuple, bool RequireDeserializable, size_t... Is>
+consteval bool is_tuple_serializable(std::index_sequence<Is...>) {
+	return (is_serializable<std::tuple_element_t<Is, Tuple>, RequireDeserializable>() && ...);
+}
+
+template<bool RequireDeserializable, typename... Ts>
+consteval bool is_variant_serializable(std::variant<Ts...>*) {
+	return (is_serializable<Ts, RequireDeserializable>() && ...);
+}
+
+template<typename T, bool RequireDeserializable>
+consteval bool is_serializable() {
+	using U = std::remove_cvref_t<T>;
+	if constexpr (RequireDeserializable && (!std::default_initializable<U> || !std::move_constructible<U> || std::is_same_v<U, std::string_view>))
+		return false;
+	else if constexpr (std::is_pointer_v<U>)
+		return false;
+	else if constexpr (has_custom_codec<U>())
+		return true;
+	else if constexpr (std::is_same_v<U, bool> || std::is_arithmetic_v<U> || std::is_enum_v<U> || StringLike<U> || ByteVector<U>)
+		return true;
+	else if constexpr (is_optional<U>::value)
+		return is_serializable<typename U::value_type, RequireDeserializable>();
+	else if constexpr (is_variant<U>::value)
+		return is_variant_serializable<RequireDeserializable>(static_cast<U*>(nullptr));
+	else if constexpr (is_std_array<U>::value)
+		return is_serializable<typename U::value_type, RequireDeserializable>();
+	else if constexpr (is_pair<U>::value || is_tuple<U>::value)
+		return is_tuple_serializable<U, RequireDeserializable>(std::make_index_sequence<std::tuple_size_v<U>>{});
+	else if constexpr (MapLike<U>)
+		return is_serializable<typename U::key_type, RequireDeserializable>() && is_serializable<typename U::mapped_type, RequireDeserializable>();
+	else if constexpr (SetLike<U> || SequenceContainer<U>)
+		return is_serializable<std::ranges::range_value_t<U>, RequireDeserializable>();
+	else if constexpr (ReflectedStruct<U>) {
+		constexpr auto ctx = std::meta::access_context::unchecked();
+		bool ok = true;
+		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
+			if constexpr (!is_field_skipped(m)) {
+				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+				if constexpr (!is_serializable<FT, RequireDeserializable>())
+					ok = false;
+			}
+		}
+		return ok;
+	}
+	else
+		return false;
 }
 
 }

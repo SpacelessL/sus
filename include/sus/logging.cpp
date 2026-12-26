@@ -287,12 +287,8 @@ void logging::init(std::string_view program, init_option option) {
 	if (contains_all(option.flags, init_option::flag::use_default_file_logger)) {
 		using namespace std::chrono;
 		auto now = system_clock::now();
-		auto now_sec = floor<seconds>(now);
-		auto in_time_t = system_clock::to_time_t(now_sec);
-		char buffer[32] = "";
-		if (auto local = localtime_safe(&in_time_t))
-			(void)std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", local);
-		auto filename = std::format("{}_{}.{:03}", program, buffer, duration_cast<milliseconds>(now - now_sec).count());
+		auto ms = duration_cast<milliseconds>(now - floor<seconds>(now)).count();
+		auto filename = std::format("{}_{}.{:03}", program, format_local_time(now), ms);
 		auto fl = std::make_unique<file_logger>(filename);
 		if (!fl->valid())
 			LOG(error)("Create file logger {} failed.", filename);

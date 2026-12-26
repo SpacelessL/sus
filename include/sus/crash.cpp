@@ -26,13 +26,8 @@ static std::atomic_flag g_crashing = ATOMIC_FLAG_INIT;
 static std::filesystem::path make_dump_path() {
 	if (!g_option.dump_path.empty())
 		return g_option.dump_path;
-	using namespace std::chrono;
-	auto now = floor<seconds>(system_clock::now());
-	auto in_time_t = system_clock::to_time_t(now);
-	char buffer[32] = "";
-	if (auto local = localtime_safe(&in_time_t))
-		(void)std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", local);
-	return std::format("{}_{}.dmp", g_program.empty() ? "sus" : g_program, buffer);
+	auto ts = format_local_time(std::chrono::system_clock::now());
+	return std::format("{}_{}.dmp", g_program.empty() ? "sus" : g_program, ts);
 }
 
 static void on_platform_crash(const platform::crash_context& ctx) noexcept {

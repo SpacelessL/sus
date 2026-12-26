@@ -118,13 +118,8 @@ consteval uint64_t hash_variant_elems(uint64_t h, std::variant<Ts...>*) {
 template<typename T>
 consteval uint64_t hash_type(uint64_t h) {
 	using U = std::remove_cvref_t<T>;
-	if constexpr (HasCodecToWire<U>) {
-		using W = std::remove_cvref_t<decltype(codec<U>::to_wire(std::declval<const U&>()))>;
-		if constexpr (requires { typename W::value_type; W{}.error(); })
-			return hash_type<typename W::value_type>(h);
-		else
-			return hash_type<W>(h);
-	}
+	if constexpr (HasCodecToWire<U>)
+		return hash_type<codec_wire_type_t<U>>(h);
 	else if constexpr (requires { { codec<U>::schema_kind } -> std::convertible_to<type_kind>; })
 		return fnv1a_step(h, static_cast<uint8_t>(codec<U>::schema_kind));
 	else if constexpr (has_custom_codec<U>())
@@ -194,13 +189,8 @@ struct schema_builder {
 	template<typename T>
 	uint32_t add() {
 		using U = std::remove_cvref_t<T>;
-		if constexpr (HasCodecToWire<U>) {
-			using W = std::remove_cvref_t<decltype(codec<U>::to_wire(std::declval<const U&>()))>;
-			if constexpr (requires { typename W::value_type; W{}.error(); })
-				return add<typename W::value_type>();
-			else
-				return add<W>();
-		}
+		if constexpr (HasCodecToWire<U>)
+			return add<codec_wire_type_t<U>>();
 		else if constexpr (requires { { codec<U>::schema_kind } -> std::convertible_to<type_kind>; }) {
 			auto key = std::type_index(typeid(U));
 			if (auto it = cache.find(key); it != cache.end())

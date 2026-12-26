@@ -11,4 +11,13 @@ std::tm* localtime_safe(const time_t* timer) {
 	return platform::localtime_safe(timer);
 }
 
+std::string format_local_time(std::chrono::system_clock::time_point tp, const char* fmt) {
+	auto sec = std::chrono::floor<std::chrono::seconds>(tp);
+	auto in_time_t = std::chrono::system_clock::to_time_t(sec);
+	char buffer[64] = "";
+	if (auto local = localtime_safe(&in_time_t))
+		(void)std::strftime(buffer, sizeof(buffer), fmt, local);
+	return buffer;
+}
+
 }

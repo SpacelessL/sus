@@ -71,59 +71,7 @@ consteval uint64_t any_type_hash() {
 }
 
 template<typename T>
-consteval bool is_any_serializable();
-
-template<typename Tuple, size_t... Is>
-consteval bool is_tuple_any_serializable(std::index_sequence<Is...>) {
-	return (is_any_serializable<std::tuple_element_t<Is, Tuple>>() && ...);
-}
-
-template<typename... Ts>
-consteval bool is_variant_any_serializable(std::variant<Ts...>*) {
-	return (is_any_serializable<Ts>() && ...);
-}
-
-template<typename T>
-consteval bool is_any_serializable() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (!std::default_initializable<U> || !std::move_constructible<U>)
-		return false;
-	else if constexpr (std::is_same_v<U, std::string_view> || std::is_pointer_v<U>)
-		return false;
-	else if constexpr (ser::detail::has_custom_codec<U>())
-		return true;
-	else if constexpr (std::is_same_v<U, bool> || std::is_arithmetic_v<U> || std::is_enum_v<U> || std::is_same_v<U, std::string> || ser::detail::ByteVector<U>)
-		return true;
-	else if constexpr (ser::detail::is_optional<U>::value)
-		return is_any_serializable<typename U::value_type>();
-	else if constexpr (ser::detail::is_variant<U>::value)
-		return is_variant_any_serializable(static_cast<U*>(nullptr));
-	else if constexpr (ser::detail::is_std_array<U>::value)
-		return is_any_serializable<typename U::value_type>();
-	else if constexpr (ser::detail::is_pair<U>::value || ser::detail::is_tuple<U>::value)
-		return is_tuple_any_serializable<U>(std::make_index_sequence<std::tuple_size_v<U>>{});
-	else if constexpr (ser::detail::MapLike<U>)
-		return is_any_serializable<typename U::key_type>() && is_any_serializable<typename U::mapped_type>();
-	else if constexpr (ser::detail::SetLike<U> || ser::detail::SequenceContainer<U>)
-		return is_any_serializable<std::ranges::range_value_t<U>>();
-	else if constexpr (ser::detail::ReflectedStruct<U>) {
-		constexpr auto ctx = std::meta::access_context::unchecked();
-		bool ok = true;
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^U, ctx))) {
-			if constexpr (!ser::detail::is_field_skipped(m)) {
-				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
-				if constexpr (!is_any_serializable<FT>())
-					ok = false;
-			}
-		}
-		return ok;
-	}
-	else
-		return false;
-}
-
-template<typename T>
-concept AnySerializable = is_any_serializable<T>();
+concept AnySerializable = ser::detail::is_serializable<T, true>();
 
 struct any_vtable {
 	std::string_view type_name;
@@ -155,6 +103,17 @@ template<typename T, size_t SboSize>
 inline constexpr bool any_use_sbo_v = sizeof(T) <= SboSize
 	&& alignof(T) <= alignof(std::max_align_t)
 	&& std::is_nothrow_move_constructible_v<T>;
+
+template<typename T, size_t SboSize, typename... Args>
+T* any_construct(void* storage, Args&&... args) {
+	if constexpr (any_use_sbo_v<T, SboSize>)
+		return std::construct_at(reinterpret_cast<T*>(storage), std::forward<Args>(args)...);
+	else {
+		auto* p = new T(std::forward<Args>(args)...);
+		*reinterpret_cast<T**>(storage) = p;
+		return p;
+	}
+}
 
 template<typename T, size_t SboSize>
 const any_vtable* get_any_vtable() noexcept {
@@ -261,20 +220,14 @@ struct any_registrar {
 					ser::binary_decoder dec(r);
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
-					if constexpr (any_use_sbo_v<T, SboSize>)
-						std::construct_at(reinterpret_cast<T*>(storage), std::move(val));
-					else
-						*reinterpret_cast<T**>(storage) = new T(std::move(val));
+					any_construct<T, SboSize>(storage, std::move(val));
 					return {};
 				},
 				.decode_json = [](void* storage, size_t, byte_reader_ref& r, ser::json_options opt) -> ser::status {
 					ser::json_decoder dec(r, opt);
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
-					if constexpr (any_use_sbo_v<T, SboSize>)
-						std::construct_at(reinterpret_cast<T*>(storage), std::move(val));
-					else
-						*reinterpret_cast<T**>(storage) = new T(std::move(val));
+					any_construct<T, SboSize>(storage, std::move(val));
 					return {};
 				},
 			};
@@ -349,17 +302,9 @@ public:
 		using U = std::decay_t<T>;
 		(void)&detail::any_registrar<U, SboSize>::registered;
 		reset();
-		if constexpr (detail::any_use_sbo_v<U, SboSize>) {
-			U* p = std::construct_at(reinterpret_cast<U*>(storage_), std::forward<Args>(args)...);
-			vtable_ = detail::get_any_vtable<U, SboSize>();
-			return *p;
-		}
-		else {
-			auto* p = new U(std::forward<Args>(args)...);
-			*reinterpret_cast<U**>(storage_) = p;
-			vtable_ = detail::get_any_vtable<U, SboSize>();
-			return *p;
-		}
+		U* p = detail::any_construct<U, SboSize>(storage_, std::forward<Args>(args)...);
+		vtable_ = detail::get_any_vtable<U, SboSize>();
+		return *p;
 	}
 
 	void reset() noexcept {
@@ -544,21 +489,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 }
 
 template<size_t SboSize, bool Copyable>
-struct std::formatter<spaceless::basic_any<SboSize, Copyable>> {
-	bool pretty = false;
-
-	template<class ParseContext>
-	[[nodiscard]] constexpr auto parse(ParseContext& ctx) {
-		auto it = ctx.begin();
-		if (it != ctx.end() && *it == 'p') {
-			pretty = true;
-			++it;
-		}
-		if (it != ctx.end() && *it != '}')
-			throw std::format_error("Invalid format specifier for spaceless::any");
-		return it;
-	}
-
+struct std::formatter<spaceless::basic_any<SboSize, Copyable>> : spaceless::ser::detail::pretty_formatter_base {
 	template<class FmtContext>
 	auto format(const spaceless::basic_any<SboSize, Copyable>& a, FmtContext& ctx) const {
 		if (!a.has_value())

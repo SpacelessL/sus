@@ -8,8 +8,8 @@ add_library(sus
 	sus/io.cpp
 	sus/logging.hpp
 	sus/logging.cpp
-	sus/crash_handler.hpp
-	sus/crash_handler.cpp
+	sus/crash.hpp
+	sus/crash.cpp
 	sus/debug.hpp
 	sus/debug.cpp
 	sus/enum.hpp
@@ -51,13 +51,15 @@ endif()
 
 if(WIN32)
 	target_sources(sus PRIVATE
-		sus/platform_windows.cpp
-		sus/crash_handler_windows.cpp
+		sus/platform/io_windows.cpp
+		sus/platform/sys_windows.cpp
+		sus/platform/crash_windows.cpp
 	)
 	target_link_libraries(sus PRIVATE dbghelp)
 else()
 	target_sources(sus PRIVATE
-		sus/platform_unix.cpp
-		sus/crash_handler_unix.cpp
+		sus/platform/io_unix.cpp
+		sus/platform/sys_unix.cpp
+		sus/platform/crash_unix.cpp
 	)
 endif()

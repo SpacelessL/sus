@@ -1,7 +1,8 @@
-#include "platform.hpp"
+#include "../platform.hpp"
 
-#include <cstdio>
-#include <cstdlib>
+#include <atomic>
+#include <format>
+#include <random>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -9,7 +10,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <io.h>
 
 namespace spaceless::platform {
 
@@ -25,6 +25,27 @@ native_handle_t open_file_write(const std::filesystem::path& path) noexcept {
 native_handle_t open_file_read(const std::filesystem::path& path) noexcept {
 	HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	return h == INVALID_HANDLE_VALUE ? invalid_handle : h;
+}
+
+temp_file create_temp_file(std::string_view prefix, std::string_view suffix) {
+	std::error_code ec;
+	auto dir = std::filesystem::temp_directory_path(ec);
+	if (ec) return {};
+
+	static std::atomic<uint64_t> counter = 0;
+	std::random_device rd;
+	uint32_t pid = static_cast<uint32_t>(::GetCurrentProcessId());
+
+	for (int attempt = 0; attempt < 64; ++attempt) {
+		uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^ counter.fetch_add(1, std::memory_order_relaxed);
+		auto path = dir / std::format("{}{:08x}{:08x}{}", prefix, pid, static_cast<uint32_t>(r), suffix);
+		HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+		if (h != INVALID_HANDLE_VALUE)
+			return { h, std::move(path) };
+		if (::GetLastError() != ERROR_FILE_EXISTS)
+			return {};
+	}
+	return {};
 }
 
 void close_handle(native_handle_t handle) noexcept {
@@ -61,40 +82,6 @@ void write_stderr(const char* data, size_t size) noexcept {
 void sync_handle(native_handle_t handle) noexcept {
 	if (handle_valid(handle))
 		(void)::FlushFileBuffers(handle);
-}
-
-bool is_stdout_tty() noexcept {
-	return ::_isatty(::_fileno(stdout)) != 0;
-}
-
-int stdout_width() noexcept {
-	CONSOLE_SCREEN_BUFFER_INFO csbi{};
-	if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
-		return static_cast<int>(csbi.srWindow.Right - csbi.srWindow.Left + 1);
-	return 80;
-}
-
-std::optional<std::string> get_env(std::string_view name) {
-	if (name.empty()) return std::nullopt;
-	std::string key(name);
-	char* buf = nullptr;
-	size_t len = 0;
-	if (::_dupenv_s(&buf, &len, key.c_str()) == 0 && buf) {
-		std::string val(buf);
-		std::free(buf);
-		return val;
-	}
-	return std::nullopt;
-}
-
-std::tm* gmtime_safe(const time_t* timer) noexcept {
-	thread_local std::tm ret;
-	return ::gmtime_s(&ret, timer) ? nullptr : &ret;
-}
-
-std::tm* localtime_safe(const time_t* timer) noexcept {
-	thread_local std::tm ret;
-	return ::localtime_s(&ret, timer) ? nullptr : &ret;
 }
 
 }

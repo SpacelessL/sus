@@ -177,6 +177,12 @@ public:
 	file_writer(file_writer&& rhs) noexcept;
 	file_writer& operator = (file_writer&& rhs) noexcept;
 
+	[[nodiscard]] static file_writer adopt(native_handle_t handle) noexcept {
+		file_writer w;
+		w.handle_ = handle;
+		return w;
+	}
+
 	bool open(const std::filesystem::path& path) noexcept;
 	void close() noexcept;
 	[[nodiscard]] bool valid() const noexcept;

@@ -1,0 +1,50 @@
+#include "../platform.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+
+namespace spaceless::platform {
+
+bool is_stdout_tty() noexcept {
+	return ::_isatty(::_fileno(stdout)) != 0;
+}
+
+int stdout_width() noexcept {
+	CONSOLE_SCREEN_BUFFER_INFO csbi{};
+	if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
+		return static_cast<int>(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+	return 80;
+}
+
+std::optional<std::string> get_env(std::string_view name) {
+	if (name.empty()) return std::nullopt;
+	std::string key(name);
+	char* buf = nullptr;
+	size_t len = 0;
+	if (::_dupenv_s(&buf, &len, key.c_str()) == 0 && buf) {
+		std::string val(buf);
+		std::free(buf);
+		return val;
+	}
+	return std::nullopt;
+}
+
+std::tm* gmtime_safe(const time_t* timer) noexcept {
+	thread_local std::tm ret;
+	return ::gmtime_s(&ret, timer) ? nullptr : &ret;
+}
+
+std::tm* localtime_safe(const time_t* timer) noexcept {
+	thread_local std::tm ret;
+	return ::localtime_s(&ret, timer) ? nullptr : &ret;
+}
+
+}

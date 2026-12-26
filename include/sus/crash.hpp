@@ -14,10 +14,10 @@ struct crash_info {
 	int code = 0;
 };
 
-class crash_handler {
+class crash {
 public:
 	struct init_option {
-		enum class flag : uint8_t {
+		enum class [[=bit_flags]] flag : uint8_t {
 			none = 0,
 			catch_signals = 1 << 0,
 			catch_terminate = 1 << 1,
@@ -35,8 +35,5 @@ public:
 	static void init(std::string_view program) { init(program, init_option{}); }
 	static void init(std::string_view program, init_option option);
 };
-
-template<>
-struct is_bit_flags<crash_handler::init_option::flag> : std::true_type {};
 
 }

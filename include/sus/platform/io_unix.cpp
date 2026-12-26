@@ -1,9 +1,8 @@
-#include "platform.hpp"
+#include "../platform.hpp"
 
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace spaceless::platform {
@@ -18,6 +17,25 @@ native_handle_t open_file_write(const std::filesystem::path& path) noexcept {
 
 native_handle_t open_file_read(const std::filesystem::path& path) noexcept {
 	return ::open(path.c_str(), O_RDONLY);
+}
+
+temp_file create_temp_file(std::string_view prefix, std::string_view suffix) {
+	std::error_code ec;
+	auto dir = std::filesystem::temp_directory_path(ec);
+	if (ec) return {};
+
+	std::string name;
+	name.reserve(prefix.size() + 6 + suffix.size());
+	name += prefix;
+	name += "XXXXXX";
+	name += suffix;
+
+	std::string full = (dir / name).string();
+	int fd = suffix.empty()
+		? ::mkstemp(full.data())
+		: ::mkstemps(full.data(), static_cast<int>(suffix.size()));
+	if (fd < 0) return {};
+	return { fd, std::filesystem::path(std::move(full)) };
 }
 
 void close_handle(native_handle_t handle) noexcept {
@@ -59,35 +77,6 @@ void write_stderr(const char* data, size_t size) noexcept {
 void sync_handle(native_handle_t handle) noexcept {
 	if (handle >= 0)
 		(void)::fsync(handle);
-}
-
-bool is_stdout_tty() noexcept {
-	return ::isatty(STDOUT_FILENO) != 0;
-}
-
-int stdout_width() noexcept {
-	winsize ws{};
-	if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
-		return static_cast<int>(ws.ws_col);
-	return 80;
-}
-
-std::optional<std::string> get_env(std::string_view name) {
-	if (name.empty()) return std::nullopt;
-	std::string key(name);
-	if (const char* v = std::getenv(key.c_str()))
-		return std::string(v);
-	return std::nullopt;
-}
-
-std::tm* gmtime_safe(const time_t* timer) noexcept {
-	thread_local std::tm ret;
-	return ::gmtime_r(timer, &ret);
-}
-
-std::tm* localtime_safe(const time_t* timer) noexcept {
-	thread_local std::tm ret;
-	return ::localtime_r(timer, &ret);
 }
 
 }

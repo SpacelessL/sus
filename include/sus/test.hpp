@@ -238,6 +238,10 @@ private:
 						constexpr auto nm = std::meta::extract<name>(std::meta::annotations_of_with_type(m, ^^name)[0]);
 						entry.test_name = nm.value;
 					}
+					else if constexpr (is_test && mname.size() > 5)
+						entry.test_name = std::string(mname.substr(5));
+					else if constexpr (is_bench && mname.size() > 6)
+						entry.test_name = std::string(mname.substr(6));
 					else
 						entry.test_name = std::string(mname);
 

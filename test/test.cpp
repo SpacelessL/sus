@@ -199,9 +199,9 @@ struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests>
 	void setup() { setup_value = 42; }
 	void teardown() { setup_value = -1; }
 
-	[[=ut::ignore]] void ignored_helper(int v) { setup_value = v; }
+	void helper(int v) { setup_value = v; }
 
-	void enum_reflection() {
+	void test_enum_reflection() {
 		static_assert(is_bit_flags_v<PermAlias>);
 		static_assert(is_bit_flags_v<const Perm>);
 		static_assert(enum_type_name<PermAlias>() == "Perm");
@@ -215,7 +215,7 @@ struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests>
 		CHECK(enum_flags_cast<NoZeroFlags>("0").value() == NoZeroFlags(0));
 	}
 
-	void scope_guard_and_math() {
+	void test_scope_guard_and_math() {
 		int sg_hits = 0;
 		auto fn = [&] { ++sg_hits; };
 		{
@@ -243,7 +243,7 @@ struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests>
 		CHECK(r2 == 21);
 	}
 
-	void time_and_formatting() {
+	void test_time_and_formatting() {
 		auto ts = format_local_time(std::chrono::system_clock::now());
 		CHECK(ts.size() == 15);
 		CHECK(ts[8] == '-');
@@ -255,7 +255,7 @@ struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests>
 		CHECK(format_duration(std::chrono::duration<double>(1e20), 2, true) == "1.00e+20s");
 	}
 
-	void mpsc_queue_safety() {
+	void test_mpsc_queue_safety() {
 		mpsc_queue<ThrowOnZero> q(4);
 		CHECK_THROWS_AS(q.enqueue(0), std::runtime_error);
 		q.enqueue(42);
@@ -270,7 +270,7 @@ struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests>
 		CHECK(fq.try_enqueue(3));
 	}
 
-	void debug_macros_and_structural_diff() {
+	void test_debug_macros_and_structural_diff() {
 		int x = -1, y = 2;
 		try {
 			spaceless::detail::scoped_expect_throw et;
@@ -311,7 +311,7 @@ struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests>
 };
 
 struct [[=ut::tag("io")]] io_tests : ut::suite<io_tests> {
-	void buffer_and_flaky_writer() {
+	void test_buffer_and_flaky_writer() {
 		static_assert(io::BufferedByteWriter<io::buffered_writer<io::file_writer>>);
 		static_assert(io::ContiguousByteReader<io::buffered_reader<io::file_reader>>);
 		static_assert(!std::constructible_from<io::any_writer, io::string_writer&>);
@@ -337,7 +337,7 @@ struct [[=ut::tag("io")]] io_tests : ut::suite<io_tests> {
 		}
 	}
 
-	void files_and_pipelines() {
+	void test_files_and_pipelines() {
 		auto tmp = platform::create_temp_file("sus_unit_", ".bin");
 		REQUIRE(tmp.handle.valid());
 		SCOPE_EXIT([&] { std::filesystem::remove(tmp.path); });
@@ -376,13 +376,11 @@ struct [[=ut::tag("io")]] io_tests : ut::suite<io_tests> {
 };
 
 struct [[=ut::tag("ser")]] serialize_tests : ut::suite<serialize_tests> {
-private:
 	RichItem make_rich() {
 		return RichItem{ 42, "hi", { std::byte(1), std::byte(2) }, { 3, 4 }, { { 10, "ten" } }, std::string("ok"), Packed{ 5, 6 } };
 	}
 
-public:
-	void binary_and_reflection() {
+	void test_binary_and_reflection() {
 		static_assert(!ser::is_bitwise_serializable<RefStruct>());
 		static_assert(!ser::is_bitwise_serializable<BitfieldStruct>());
 		static_assert(!ser::is_bitwise_serializable<long double>());
@@ -425,7 +423,7 @@ public:
 		CHECK(ser::from_binary<decltype(bigp)>(bigp_bin, { .max_allocation_bytes = 150 }).error().code == ser::errc::limit_exceeded);
 	}
 
-	void json_and_text_strictness() {
+	void test_json_and_text_strictness() {
 		using Var = std::variant<int, std::string>;
 		CHECK(std::get<std::string>(ser::from_json<Var>(R"({"value":"rev","index":1})").value()) == "rev");
 		CHECK(!ser::from_json<int>("01").has_value());
@@ -443,7 +441,7 @@ public:
 		CHECK((std::move(saved_pipe) | ser::to_string()).value() == "\"owned_temp_for_pipe\"");
 	}
 
-	void stream_pipelines_and_any() {
+	void test_stream_pipelines_and_any() {
 		auto ri = make_rich();
 		auto tmp = platform::create_temp_file("sus_ser_", ".bin");
 		tmp.handle.reset();
@@ -486,7 +484,7 @@ public:
 		CHECK(!ser::from_binary<spaceless::any>(ua_bin).has_value());
 	}
 
-	void cli_roundtrip() {
+	void test_cli_roundtrip() {
 		CliCfg cfg;
 		cfg.cmd = BuildCmd{ 8, "-weird.cpp" };
 		cfg.color = false;
@@ -521,7 +519,7 @@ struct [[=ut::tag("console"), =ut::serial]] console_and_progress_tests : ut::sui
 	void setup() { prev_opts = console::options(); }
 	void teardown() { console::set_options(prev_opts); }
 
-	void ansi_styling_and_truncation() {
+	void test_ansi_styling_and_truncation() {
 		console::style st = console::style{}.fg(console::color::cyan).bold();
 		std::string styled_str = std::format("{}", console::styled("hello", st, console::mode::always));
 		CHECK(console::strip_ansi(styled_str) == "hello");
@@ -543,7 +541,7 @@ struct [[=ut::tag("console"), =ut::serial]] console_and_progress_tests : ut::sui
 		CHECK(osc8_trunc.find("\033]8;;\033\\") != std::string::npos);
 	}
 
-	void progress_hierarchy_and_safety() {
+	void test_progress_hierarchy_and_safety() {
 		console::set_options({ .color = console::mode::never, .unicode = console::mode::always, .live = console::mode::never });
 
 		auto pb = std::make_shared<progress_bar>(100.0);
@@ -653,7 +651,7 @@ struct [[=ut::tag("console"), =ut::serial]] console_and_progress_tests : ut::sui
 		CHECK(g2->done());
 	}
 
-	void live_slot_reentrancy_and_state() {
+	void test_live_slot_reentrancy_and_state() {
 		auto inner_slot = std::make_shared<console::live_slot>(console::create_live_slot());
 		auto outer_slot = console::create_live_slot([inner_slot](int, std::vector<std::string>&) {});
 		inner_slot.reset();
@@ -673,7 +671,7 @@ struct [[=ut::tag("console"), =ut::serial]] console_and_progress_tests : ut::sui
 };
 
 struct [[=ut::tag("logging"), =ut::serial]] logging_tests : ut::suite<logging_tests> {
-	void multithreaded_and_rate_limit() {
+	void test_multithreaded_and_rate_limit() {
 		auto sl = std::make_unique<ReentrantSyncLogger>();
 		auto* sl_ptr = sl.get();
 		logging::register_sync_logger(std::move(sl));

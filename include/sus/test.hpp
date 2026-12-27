@@ -39,12 +39,6 @@ struct skip {
 	consteval skip(std::string_view s = "") : reason(std::define_static_string(s)) {}
 };
 
-struct bench_t {};
-inline constexpr bench_t bench{};
-
-struct ignore_t {};
-inline constexpr ignore_t ignore{};
-
 struct serial_t {};
 inline constexpr serial_t serial{};
 
@@ -228,14 +222,13 @@ private:
 				&& std::meta::is_public(m)
 				&& std::meta::has_identifier(m)) {
 				constexpr std::string_view mname = std::meta::identifier_of(m);
-				constexpr bool is_ignored = !std::meta::annotations_of_with_type(m, ^^ignore_t).empty();
-				constexpr bool is_lifecycle = (mname == "setup" || mname == "teardown");
-				if constexpr (!is_ignored && !is_lifecycle) {
+				constexpr bool is_test = mname.starts_with("test_");
+				constexpr bool is_bench = mname.starts_with("bench_");
+				if constexpr (is_test || is_bench) {
 					using Ret = typename [:std::meta::return_type_of(m):];
 					static_assert(std::meta::parameters_of(m).empty() && std::is_void_v<Ret>
-						, "Public non-static methods in ut::suite<Derived> must be void() (make helpers private or annotate [[=ut::ignore]])");
+						, "test_* and bench_* methods in ut::suite<Derived> must have signature void()");
 
-					constexpr bool method_bench = !std::meta::annotations_of_with_type(m, ^^bench_t).empty() || mname.starts_with("bench_");
 					constexpr bool method_serial = suite_serial || !std::meta::annotations_of_with_type(m, ^^serial_t).empty();
 					constexpr bool method_skipped = !std::meta::annotations_of_with_type(m, ^^skip).empty();
 
@@ -254,7 +247,7 @@ private:
 						constexpr auto tv = std::meta::extract<tag>(a);
 						entry.tags.emplace_back(tv.value);
 					}
-					entry.is_bench = method_bench;
+					entry.is_bench = is_bench;
 					entry.is_serial = method_serial;
 					entry.is_skipped = suite_skipped || method_skipped;
 					if constexpr (method_skipped) {

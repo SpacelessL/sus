@@ -9,6 +9,7 @@
 #include <meta>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -69,9 +70,17 @@ struct color_scale {
 };
 
 struct color_rule {
-	std::vector<size_t> rows;
+	std::vector<std::string> col_names;
 	std::vector<size_t> cols;
+	std::vector<size_t> rows;
 	color_scale scale;
+
+	[[nodiscard]] static color_rule columns(std::vector<std::string> names, color_scale s, std::vector<size_t> rows = {}) {
+		return { std::move(names), {}, std::move(rows), s };
+	}
+	[[nodiscard]] static color_rule indices(std::vector<size_t> cols, color_scale s, std::vector<size_t> rows = {}) {
+		return { {}, std::move(cols), std::move(rows), s };
+	}
 };
 
 struct table_render_option {
@@ -88,33 +97,51 @@ struct csv_option {
 	char delimiter = ',';
 	bool has_header = true;
 	bool parse_numbers = true;
-	bool include_suffix_on_write = true;
 };
 
 class table {
 public:
 	struct cell {
-		std::optional<double> value;
 		std::string text;
+		std::optional<double> value;
 		std::optional<console::style> style;
 		std::optional<table_align> align;
-		int precision = -1;
 
 		cell() = default;
 		cell(std::string s) : text(std::move(s)) {}
 		cell(std::string_view sv) : text(sv) {}
 		cell(const char* s) : text(s ? s : "") {}
-		cell(double v, std::string suffix = {}, int prec = -1) : value(v), text(std::move(suffix)), precision(prec) {}
+		cell(std::span<const std::byte> bytes) : text(reinterpret_cast<const char*>(bytes.data()), bytes.size()) {}
+		cell(double v) : value(v) {}
 		template<std::integral I>
 		requires (!std::is_same_v<std::remove_cvref_t<I>, bool>)
-		cell(I v, std::string suffix = {}, int prec = -1) : value(static_cast<double>(v)), text(std::move(suffix)), precision(prec) {}
+		cell(I v) : value(static_cast<double>(v)) {}
 		cell(bool b) : text(b ? "true" : "false") {}
 
 		[[nodiscard]] cell with_style(console::style st) && { style = st; return std::move(*this); }
 		[[nodiscard]] cell with_align(table_align a) && { align = a; return std::move(*this); }
-		[[nodiscard]] cell with_precision(int prec) && { precision = prec; return std::move(*this); }
 
-		[[nodiscard]] std::string format_plain() const;
+		[[nodiscard]] std::string format_plain(int col_precision = -1) const;
+	};
+
+	class row_ref {
+	public:
+		row_ref(table& tbl, size_t row_idx) noexcept : tbl_(&tbl), row_idx_(row_idx) {}
+
+		[[nodiscard]] cell& operator [] (std::string_view col_name) {
+			size_t c = tbl_->ensure_column(col_name);
+			return (*this)[c];
+		}
+
+		[[nodiscard]] cell& operator [] (size_t col_idx) {
+			auto& row = tbl_->rows_[row_idx_];
+			if (col_idx >= row.size()) row.resize(col_idx + 1);
+			return row[col_idx];
+		}
+
+	private:
+		table* tbl_;
+		size_t row_idx_;
 	};
 
 	table() = default;
@@ -124,18 +151,26 @@ public:
 	void set_headers(std::vector<std::string> headers) { headers_ = std::move(headers); }
 	[[nodiscard]] const std::vector<std::string>& headers() const noexcept { return headers_; }
 
-	void set_column_align(size_t col, table_align a);
+	[[nodiscard]] size_t ensure_column(std::string_view name);
+	[[nodiscard]] std::optional<size_t> find_column(std::string_view name) const noexcept;
 
-	void add_color_scale(std::vector<size_t> rows, color_scale scale) {
-		rules_.push_back(color_rule{ std::move(rows), {}, scale });
+	void set_column_align(size_t col, table_align a);
+	void set_column_align(std::string_view name, table_align a) { set_column_align(ensure_column(name), a); }
+	void set_column_precision(size_t col, int prec);
+	void set_column_precision(std::string_view name, int prec) { set_column_precision(ensure_column(name), prec); }
+
+	void add_color_scale(std::vector<std::string> col_names, color_scale scale, std::vector<size_t> rows = {}) {
+		rules_.push_back(color_rule::columns(std::move(col_names), scale, std::move(rows)));
 	}
-	void add_color_scale(std::vector<size_t> rows, std::vector<size_t> cols, color_scale scale) {
-		rules_.push_back(color_rule{ std::move(rows), std::move(cols), scale });
-	}
-	void add_column_color_scale(size_t col, color_scale scale, std::vector<size_t> rows = {}) {
-		rules_.push_back(color_rule{ std::move(rows), { col }, scale });
+	void add_color_scale(std::vector<size_t> cols, color_scale scale, std::vector<size_t> rows = {}) {
+		rules_.push_back(color_rule::indices(std::move(cols), scale, std::move(rows)));
 	}
 	void clear_color_scales() noexcept { rules_.clear(); }
+
+	[[nodiscard]] row_ref add_row() {
+		rows_.emplace_back();
+		return { *this, rows_.size() - 1 };
+	}
 
 	void add_row(std::vector<cell> row) { rows_.push_back(std::move(row)); }
 
@@ -229,6 +264,7 @@ private:
 	std::vector<std::string> headers_;
 	std::vector<std::vector<cell>> rows_;
 	std::vector<std::optional<table_align>> col_aligns_;
+	std::vector<int> col_precisions_;
 	std::vector<color_rule> rules_;
 };
 

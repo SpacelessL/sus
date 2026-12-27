@@ -129,6 +129,14 @@ std::optional<double> try_parse_number(std::string_view s) noexcept {
 	return std::nullopt;
 }
 
+std::optional<double> cell_numeric_value(const table::cell& c) noexcept {
+	if (c.value.has_value())
+		return std::isfinite(*c.value) ? c.value : std::nullopt;
+	if (!c.text.empty())
+		return try_parse_number(c.text);
+	return std::nullopt;
+}
+
 }
 
 console::style color_scale::evaluate(double v, double lo, double hi) const noexcept {
@@ -178,20 +186,35 @@ console::style color_scale::evaluate(double v, double lo, double hi) const noexc
 	return st;
 }
 
-std::string table::cell::format_plain() const {
-	std::string out;
+std::string table::cell::format_plain(int col_precision) const {
 	if (value.has_value()) {
-		if (!std::isfinite(*value)) out += "--";
-		else if (precision >= 0) std::format_to(std::back_inserter(out), "{:.{}f}", *value, precision);
-		else std::format_to(std::back_inserter(out), "{:g}", *value);
+		if (!std::isfinite(*value)) return "--";
+		if (col_precision >= 0) return std::format("{:.{}f}", *value, col_precision);
+		return std::format("{:g}", *value);
 	}
-	out += text;
-	return out;
+	return text;
+}
+
+std::optional<size_t> table::find_column(std::string_view name) const noexcept {
+	for (size_t i = 0; i < headers_.size(); ++i)
+		if (headers_[i] == name) return i;
+	return std::nullopt;
+}
+
+size_t table::ensure_column(std::string_view name) {
+	if (auto idx = find_column(name)) return *idx;
+	headers_.emplace_back(name);
+	return headers_.size() - 1;
 }
 
 void table::set_column_align(size_t col, table_align a) {
 	if (col >= col_aligns_.size()) col_aligns_.resize(col + 1);
 	col_aligns_[col] = a;
+}
+
+void table::set_column_precision(size_t col, int prec) {
+	if (col >= col_precisions_.size()) col_precisions_.resize(col + 1, -1);
+	col_precisions_[col] = prec;
 }
 
 size_t table::col_count() const noexcept {
@@ -219,7 +242,8 @@ std::string table::render(const table_render_option& opt) const {
 
 	for (size_t r = 0; r < rows_.size(); ++r) {
 		for (size_t c = 0; c < rows_[r].size(); ++c) {
-			texts[r][c] = rows_[r][c].format_plain();
+			int prec = c < col_precisions_.size() ? col_precisions_[c] : -1;
+			texts[r][c] = rows_[r][c].format_plain(prec);
 			widths[c] = std::max(widths[c], console::visible_width(texts[r][c]));
 		}
 	}
@@ -246,13 +270,15 @@ std::string table::render(const table_render_option& opt) const {
 		if (target_rows.empty()) continue;
 
 		std::vector<size_t> target_cols;
-		if (rule.cols.empty()) {
+		for (const auto& cname : rule.col_names) {
+			if (auto idx = find_column(cname))
+				target_cols.push_back(*idx);
+		}
+		for (size_t c : rule.cols)
+			if (c < ncols) target_cols.push_back(c);
+		if (rule.col_names.empty() && rule.cols.empty()) {
 			target_cols.resize(ncols);
 			for (size_t c = 0; c < ncols; ++c) target_cols[c] = c;
-		}
-		else {
-			for (size_t c : rule.cols)
-				if (c < ncols) target_cols.push_back(c);
 		}
 		if (target_cols.empty()) continue;
 
@@ -262,19 +288,22 @@ std::string table::render(const table_render_option& opt) const {
 			bool found = false;
 			for (size_t r : target_rows) {
 				for (size_t c : gr_cols) {
-					if (c < rows_[r].size() && rows_[r][c].value && std::isfinite(*rows_[r][c].value)) {
-						double v = *rows_[r][c].value;
-						if (v < lo) lo = v;
-						if (v > hi) hi = v;
-						found = true;
+					if (c < rows_[r].size()) {
+						if (auto v = cell_numeric_value(rows_[r][c])) {
+							if (*v < lo) lo = *v;
+							if (*v > hi) hi = *v;
+							found = true;
+						}
 					}
 				}
 			}
 			if (!found) return;
 			for (size_t r : target_rows) {
 				for (size_t c : gr_cols) {
-					if (c < rows_[r].size() && rows_[r][c].value && std::isfinite(*rows_[r][c].value))
-						styles[r][c] = rule.scale.evaluate(*rows_[r][c].value, lo, hi);
+					if (c < rows_[r].size()) {
+						if (auto v = cell_numeric_value(rows_[r][c]))
+							styles[r][c] = rule.scale.evaluate(*v, lo, hi);
+					}
 				}
 			}
 		};
@@ -353,12 +382,8 @@ std::string table::to_csv(const csv_option& opt) const {
 		for (size_t c = 0; c < ncols; ++c) {
 			if (c > 0) out.push_back(opt.delimiter);
 			if (c < row.size()) {
-				if (row[c].value.has_value() && !opt.include_suffix_on_write) {
-					std::string num = std::format("{:g}", *row[c].value);
-					append_csv_field(out, num, opt.delimiter);
-				}
-				else
-					append_csv_field(out, row[c].format_plain(), opt.delimiter);
+				int prec = c < col_precisions_.size() ? col_precisions_[c] : -1;
+				append_csv_field(out, row[c].format_plain(prec), opt.delimiter);
 			}
 		}
 		out.push_back('\n');

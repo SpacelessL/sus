@@ -310,7 +310,7 @@ void logging::init(std::string_view program, init_option option) {
 		auto base = std::filesystem::path(program).filename().string();
 		if (base.empty()) base = "sus";
 		auto filename = std::format("{}_{}.{:03}", base, format_local_time(now), ms);
-		auto w = io::buffered(64ull << 10) | io::rotating_file_writer(filename);
+		auto w = io::rotating_file_writer(filename);
 		if (!w.valid())
 			LOG(error)("Create file logger {} failed.", filename);
 		else

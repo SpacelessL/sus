@@ -213,75 +213,118 @@ inline bool is_stdout_tty() noexcept {
 
 class file_writer {
 public:
-	file_writer() noexcept = default;
-	explicit file_writer(const std::filesystem::path& path);
-	~file_writer() = default;
+	static constexpr size_t kDefaultBufferSize = 64ull << 10;
+
+	explicit file_writer(size_t buffer_size = kDefaultBufferSize) noexcept : buf_cap_(buffer_size) {}
+	explicit file_writer(const std::filesystem::path& path, size_t buffer_size = kDefaultBufferSize);
+	~file_writer();
 
 	file_writer(const file_writer&) = delete;
 	file_writer& operator = (const file_writer&) = delete;
-	file_writer(file_writer&& rhs) noexcept = default;
-	file_writer& operator = (file_writer&& rhs) noexcept = default;
+	file_writer(file_writer&& rhs) noexcept;
+	file_writer& operator = (file_writer&& rhs) noexcept;
 
-	[[nodiscard]] static file_writer adopt(native_handle_t handle) noexcept {
-		file_writer w;
+	[[nodiscard]] static file_writer adopt(native_handle_t handle, size_t buffer_size = kDefaultBufferSize) {
+		file_writer w(buffer_size);
 		w.handle_.reset(handle);
+		w.ensure_buffer();
 		return w;
 	}
-	[[nodiscard]] static file_writer adopt(platform::unique_handle handle) noexcept {
-		file_writer w;
+	[[nodiscard]] static file_writer adopt(platform::unique_handle handle, size_t buffer_size = kDefaultBufferSize) {
+		file_writer w(buffer_size);
 		w.handle_ = std::move(handle);
+		w.ensure_buffer();
 		return w;
 	}
 
 	bool open(const std::filesystem::path& path) noexcept;
-	void close() noexcept { handle_.reset(); }
+	void close() noexcept;
 	[[nodiscard]] bool valid() const noexcept { return handle_.valid(); }
 	[[nodiscard]] native_handle_t native_handle() const noexcept { return handle_.get(); }
 	[[nodiscard]] uint64_t bytes_written() const noexcept { return bytes_written_; }
-
-	status write(std::span<const std::byte> bytes) noexcept;
+	[[nodiscard]] size_t buffer_size() const noexcept { return buf_cap_; }
+	status set_buffer_size(size_t buffer_size);
+	status write(std::span<const std::byte> bytes) noexcept {
+		if (!valid()) return std::unexpected(errc::invalid_state);
+		if (bytes.empty()) return {};
+		if (buf_ && bytes.size() <= buf_cap_ - pos_) {
+			std::memcpy(buf_.get() + pos_, bytes.data(), bytes.size());
+			pos_ += bytes.size();
+			bytes_written_ += bytes.size();
+			return {};
+		}
+		return write_slow(bytes);
+	}
 	status write(std::string_view sv) noexcept { return write(as_bytes(sv)); }
+	result<std::byte*> reserve(size_t n);
+	void advance(size_t n) noexcept { pos_ += n; bytes_written_ += n; }
 	status flush() noexcept;
 	status finish() noexcept { return flush(); }
+	void emergency_flush() noexcept;
+	[[nodiscard]] std::span<const std::byte> pending() const noexcept { return { buf_.get(), pos_ }; }
 
 private:
+	void ensure_buffer() noexcept;
+	status flush_buffer() noexcept;
+	status write_slow(std::span<const std::byte> bytes) noexcept;
+
 	platform::unique_handle handle_;
+	std::unique_ptr<std::byte[]> buf_;
+	size_t buf_cap_ = kDefaultBufferSize;
+	size_t pos_ = 0;
 	uint64_t bytes_written_ = 0;
 };
 
 class file_reader {
 public:
-	file_reader() noexcept = default;
-	explicit file_reader(const std::filesystem::path& path);
+	static constexpr size_t kDefaultBufferSize = 64ull << 10;
+
+	explicit file_reader(size_t buffer_size = kDefaultBufferSize) noexcept : buf_cap_(buffer_size) {}
+	explicit file_reader(const std::filesystem::path& path, size_t buffer_size = kDefaultBufferSize);
 	~file_reader() = default;
 
 	file_reader(const file_reader&) = delete;
 	file_reader& operator = (const file_reader&) = delete;
-	file_reader(file_reader&& rhs) noexcept = default;
-	file_reader& operator = (file_reader&& rhs) noexcept = default;
+	file_reader(file_reader&& rhs) noexcept;
+	file_reader& operator = (file_reader&& rhs) noexcept;
 
-	[[nodiscard]] static file_reader adopt(native_handle_t handle) noexcept {
-		file_reader r;
+	[[nodiscard]] static file_reader adopt(native_handle_t handle, size_t buffer_size = kDefaultBufferSize) {
+		file_reader r(buffer_size);
 		r.handle_.reset(handle);
+		r.ensure_buffer();
 		return r;
 	}
-	[[nodiscard]] static file_reader adopt(platform::unique_handle handle) noexcept {
-		file_reader r;
+	[[nodiscard]] static file_reader adopt(platform::unique_handle handle, size_t buffer_size = kDefaultBufferSize) {
+		file_reader r(buffer_size);
 		r.handle_ = std::move(handle);
+		r.ensure_buffer();
 		return r;
 	}
 
 	bool open(const std::filesystem::path& path) noexcept;
-	void close() noexcept { handle_.reset(); }
+	void close() noexcept;
 	[[nodiscard]] bool valid() const noexcept { return handle_.valid(); }
 	[[nodiscard]] native_handle_t native_handle() const noexcept { return handle_.get(); }
 	[[nodiscard]] uint64_t bytes_read() const noexcept { return bytes_read_; }
+	[[nodiscard]] size_t buffer_size() const noexcept { return buf_cap_; }
 
 	result<size_t> read_some(std::span<std::byte> buf) noexcept;
 	status read_exact(std::span<std::byte> buf) noexcept;
+	result<const std::byte*> peek(size_t n);
+	result<std::span<const std::byte>> peek_available() noexcept;
+	void consume(size_t n) noexcept;
 
 private:
+	void ensure_buffer() noexcept;
+
 	platform::unique_handle handle_;
+	std::unique_ptr<std::byte[]> buf_;
+	size_t buf_cap_ = kDefaultBufferSize;
+	size_t buf_alloc_ = 0;
+	size_t pos_ = 0;
+	size_t len_ = 0;
+	std::byte inline_byte_{};
+	bool inline_valid_ = false;
 	uint64_t bytes_read_ = 0;
 };
 
@@ -289,7 +332,8 @@ class rotating_file_writer {
 public:
 	static constexpr size_t kDefaultMaxFileSize = 100'000'000;
 
-	explicit rotating_file_writer(std::filesystem::path prefix, size_t max_file_size = kDefaultMaxFileSize, std::string suffix = ".log");
+	explicit rotating_file_writer(std::filesystem::path prefix, size_t max_file_size = kDefaultMaxFileSize
+		, std::string suffix = ".log", size_t buffer_size = file_writer::kDefaultBufferSize);
 	~rotating_file_writer() = default;
 
 	rotating_file_writer(const rotating_file_writer&) = delete;
@@ -304,6 +348,7 @@ public:
 	status write(std::string_view sv) { return write(as_bytes(sv)); }
 	status flush() noexcept { return file_.flush(); }
 	status finish() noexcept { return file_.finish(); }
+	void emergency_flush() noexcept { file_.emergency_flush(); }
 
 private:
 	void advance();
@@ -605,22 +650,46 @@ template<ByteReader R>
 [[nodiscard]] result<bool> read_line(R& r, std::string& out) {
 	out.clear();
 	bool any = false;
-	while (true) {
-		std::byte b{};
-		auto got = r.read_some({ &b, 1 });
-		if (!got) return std::unexpected(got.error());
-		if (*got == 0) {
-			if (!any) return false;
-			if (!out.empty() && out.back() == '\r') out.pop_back();
-			return true;
+	if constexpr (requires(R& rr) { { rr.peek_available() } -> std::same_as<result<std::span<const std::byte>>>; rr.consume(size_t(0)); }) {
+		while (true) {
+			auto avail = r.peek_available();
+			if (!avail) return std::unexpected(avail.error());
+			if (avail->empty()) {
+				if (!any) return false;
+				if (!out.empty() && out.back() == '\r') out.pop_back();
+				return true;
+			}
+			any = true;
+			const char* base = reinterpret_cast<const char*>(avail->data());
+			if (const void* found = std::memchr(base, '\n', avail->size())) {
+				size_t len = static_cast<size_t>(static_cast<const char*>(found) - base);
+				out.append(base, len);
+				r.consume(len + 1);
+				if (!out.empty() && out.back() == '\r') out.pop_back();
+				return true;
+			}
+			out.append(base, avail->size());
+			r.consume(avail->size());
 		}
-		any = true;
-		char c = static_cast<char>(b);
-		if (c == '\n') {
-			if (!out.empty() && out.back() == '\r') out.pop_back();
-			return true;
+	}
+	else {
+		while (true) {
+			std::byte b{};
+			auto got = r.read_some({ &b, 1 });
+			if (!got) return std::unexpected(got.error());
+			if (*got == 0) {
+				if (!any) return false;
+				if (!out.empty() && out.back() == '\r') out.pop_back();
+				return true;
+			}
+			any = true;
+			char c = static_cast<char>(b);
+			if (c == '\n') {
+				if (!out.empty() && out.back() == '\r') out.pop_back();
+				return true;
+			}
+			out.push_back(c);
 		}
-		out.push_back(c);
 	}
 }
 

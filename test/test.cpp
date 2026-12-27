@@ -338,18 +338,21 @@ struct [[=ut::tag("io")]] io_tests : ut::suite<io_tests> {
 	}
 
 	void test_files_and_pipelines() {
+		static_assert(io::BufferedByteWriter<io::file_writer>);
+		static_assert(io::ContiguousByteReader<io::file_reader>);
+
 		auto tmp = platform::create_temp_file("sus_unit_", ".bin");
 		REQUIRE(tmp.handle.valid());
 		SCOPE_EXIT([&] { std::filesystem::remove(tmp.path); });
 
 		{
-			auto w = io::file_writer::adopt(std::move(tmp.handle));
+			auto w = io::file_writer::adopt(std::move(tmp.handle), 16);
 			REQUIRE(w.write("line1\nline2\r\nline3").has_value());
 		}
 		CHECK(io::read_file_string(tmp.path).value() == "line1\nline2\r\nline3");
 
 		{
-			auto fin = io::file_reader(tmp.path) | io::buffered(8);
+			io::file_reader fin(tmp.path, 8);
 			std::string line;
 			CHECK(io::read_line(fin, line).value() && line == "line1");
 			CHECK(io::read_line(fin, line).value() && line == "line2");
@@ -358,11 +361,22 @@ struct [[=ut::tag("io")]] io_tests : ut::suite<io_tests> {
 		}
 
 		{
-			auto fout = xor_enc(0x5A) | io::buffered(16) | io::file_writer(tmp.path);
+			io::file_writer unbuf_w(tmp.path, 0);
+			REQUIRE(unbuf_w.write("unbuffered_ok\nsecond").has_value());
+			unbuf_w.close();
+			io::file_reader unbuf_r(tmp.path, 0);
+			std::string line;
+			CHECK(io::read_line(unbuf_r, line).value() && line == "unbuffered_ok");
+			CHECK(io::read_line(unbuf_r, line).value() && line == "second");
+			CHECK(!io::read_line(unbuf_r, line).value());
+		}
+
+		{
+			auto fout = xor_enc(0x5A) | io::file_writer(tmp.path, 16);
 			REQUIRE(fout.write("standalone_io_pipe").has_value());
 			REQUIRE(fout.finish().has_value());
 
-			auto fin = io::file_reader(tmp.path) | io::buffered(16) | xor_dec(0x5A);
+			auto fin = io::file_reader(tmp.path, 16) | xor_dec(0x5A);
 			CHECK(io::read_all_string(fin).value() == "standalone_io_pipe");
 		}
 
@@ -453,12 +467,12 @@ struct [[=ut::tag("ser")]] serialize_tests : ut::suite<serialize_tests> {
 
 		for (ser::any_format fmt : { ser::any_format(ser::binary()), ser::any_format(ser::json()) }) {
 			{
-				ser::any_serializer s(fmt, io::buffered() | io::file_writer(tmp.path));
+				ser::any_serializer s(fmt, io::file_writer(tmp.path));
 				REQUIRE(s.write(ri).has_value());
 				REQUIRE(s.finish().has_value());
 			}
 			{
-				ser::any_deserializer dec(fmt, io::file_reader(tmp.path) | io::buffered());
+				ser::any_deserializer dec(fmt, io::file_reader(tmp.path));
 				CHECK(dec.read<RichItem>().value() == ri);
 			}
 		}
@@ -672,14 +686,24 @@ struct [[=ut::tag("console"), =ut::serial]] console_and_progress_tests : ut::sui
 
 struct [[=ut::tag("table")]] table_tests : ut::suite<table_tests> {
 	void test_cells_borders_and_color_scales() {
-		table tbl({ "Metric", "Delta", "Score" }, {
-			color_rule{ { 0, 1, 2 }, { 1 }, color_scale::diverging(0.0) },
-			color_rule{ { 0, 1, 2 }, { 2 }, color_scale::red_to_green() },
-		});
-		tbl.add_row("fast", table::cell(-10.0, "%", 1), table::cell(95.0));
-		tbl.add_row("same", table::cell(0.0, "%", 1), table::cell(50.0));
-		tbl.add_row("slow", table::cell(20.0, "%", 1), table::cell(10.0));
-		tbl.add_row("summary", table::cell(3.3, "%", 1), table::cell(51.7));
+		table tbl;
+		auto r0 = tbl.add_row();
+		r0["Metric"] = "fast";
+		r0["Delta (%)"] = -10.0;
+		r0["Score"] = 95.0;
+
+		auto r1 = tbl.add_row();
+		r1["Metric"] = io::as_bytes("same");
+		r1["Delta (%)"] = 0.0;
+
+		auto r2 = tbl.add_row();
+		r2["Metric"] = "slow";
+		r2["Delta (%)"] = 20.0;
+		r2["Score"] = 10.0;
+
+		tbl.set_column_precision("Delta (%)", 1);
+		tbl.add_color_scale({ "Delta (%)" }, color_scale::diverging(0.0));
+		tbl.add_color_scale({ "Score" }, color_scale::red_to_green());
 
 		std::string colored = std::format("{:c}", tbl);
 		std::string plain = std::format("{:p}", tbl);
@@ -687,8 +711,8 @@ struct [[=ut::tag("table")]] table_tests : ut::suite<table_tests> {
 		CHECK(colored.find("\033[38;2;245;245;245m") != std::string::npos);
 		CHECK(colored.find("\033[38;2;240;85;85m") != std::string::npos);
 		CHECK(console::strip_ansi(colored) == plain);
-		CHECK(plain.find("-10.0%") != std::string::npos);
-		CHECK(plain.find("summary") != std::string::npos);
+		CHECK(plain.find("-10.0") != std::string::npos);
+		CHECK(plain.find("same") != std::string::npos);
 
 		std::string md = std::format("{:m}", tbl);
 		CHECK(md.find("| Metric") != std::string::npos);

@@ -211,9 +211,11 @@ inline bool is_stdout_tty() noexcept {
 	return platform::is_stdout_tty();
 }
 
+inline constexpr size_t kDefaultBufferSize = 32ull << 10;
+
 class file_writer {
 public:
-	static constexpr size_t kDefaultBufferSize = 64ull << 10;
+	static constexpr size_t kDefaultBufferSize = io::kDefaultBufferSize;
 
 	explicit file_writer(size_t buffer_size = kDefaultBufferSize) noexcept : buf_cap_(buffer_size) {}
 	explicit file_writer(const std::filesystem::path& path, size_t buffer_size = kDefaultBufferSize);
@@ -277,7 +279,7 @@ private:
 
 class file_reader {
 public:
-	static constexpr size_t kDefaultBufferSize = 64ull << 10;
+	static constexpr size_t kDefaultBufferSize = io::kDefaultBufferSize;
 
 	explicit file_reader(size_t buffer_size = kDefaultBufferSize) noexcept : buf_cap_(buffer_size) {}
 	explicit file_reader(const std::filesystem::path& path, size_t buffer_size = kDefaultBufferSize);
@@ -370,7 +372,7 @@ requires ByteWriter<std::remove_reference_t<W>>
 class buffered_writer {
 	static_assert(!std::is_rvalue_reference_v<W>, "buffered_writer cannot store an rvalue reference");
 public:
-	explicit buffered_writer(W&& inner, size_t capacity = 64ull << 10)
+	explicit buffered_writer(W&& inner, size_t capacity = kDefaultBufferSize)
 		: inner_(std::forward<W>(inner)), buf_(capacity > 0 ? capacity : 4096) {}
 
 	buffered_writer(const buffered_writer&) = delete;
@@ -471,14 +473,14 @@ private:
 
 template<typename W>
 requires ByteWriter<std::remove_reference_t<W>>
-buffered_writer(W&&, size_t = 64ull << 10) -> buffered_writer<stored_stream_t<W>>;
+buffered_writer(W&&, size_t = kDefaultBufferSize) -> buffered_writer<stored_stream_t<W>>;
 
 template<typename R>
 requires ByteReader<std::remove_reference_t<R>>
 class buffered_reader {
 	static_assert(!std::is_rvalue_reference_v<R>, "buffered_reader cannot store an rvalue reference");
 public:
-	explicit buffered_reader(R&& inner, size_t capacity = 64ull << 10)
+	explicit buffered_reader(R&& inner, size_t capacity = kDefaultBufferSize)
 		: inner_(std::forward<R>(inner)), buf_(capacity > 0 ? capacity : 4096) {}
 
 	buffered_reader(const buffered_reader&) = delete;
@@ -561,7 +563,7 @@ private:
 
 template<typename R>
 requires ByteReader<std::remove_reference_t<R>>
-buffered_reader(R&&, size_t = 64ull << 10) -> buffered_reader<stored_stream_t<R>>;
+buffered_reader(R&&, size_t = kDefaultBufferSize) -> buffered_reader<stored_stream_t<R>>;
 
 template<typename Fn>
 struct adaptor {
@@ -604,7 +606,7 @@ template<ByteReader R, typename Fn>
 	return std::move(a.fn)(std::forward<R>(reader));
 }
 
-[[nodiscard]] inline auto buffered(size_t capacity = 64ull << 10) noexcept {
+[[nodiscard]] inline auto buffered(size_t capacity = kDefaultBufferSize) noexcept {
 	return make_adaptor([capacity](auto&& s) {
 		using S = stored_stream_t<decltype(s)>;
 		if constexpr (ByteWriter<S>)
@@ -637,12 +639,12 @@ result<Container> read_all_into(R& r, size_t chunk_size) {
 }
 
 template<ByteReader R>
-[[nodiscard]] result<std::vector<std::byte>> read_all(R& r, size_t chunk_size = 64ull << 10) {
+[[nodiscard]] result<std::vector<std::byte>> read_all(R& r, size_t chunk_size = kDefaultBufferSize) {
 	return detail::read_all_into<std::vector<std::byte>>(r, chunk_size);
 }
 
 template<ByteReader R>
-[[nodiscard]] result<std::string> read_all_string(R& r, size_t chunk_size = 64ull << 10) {
+[[nodiscard]] result<std::string> read_all_string(R& r, size_t chunk_size = kDefaultBufferSize) {
 	return detail::read_all_into<std::string>(r, chunk_size);
 }
 
@@ -694,7 +696,7 @@ template<ByteReader R>
 }
 
 template<ByteReader R, ByteWriter W>
-[[nodiscard]] result<uint64_t> copy(R& src, W& dst, size_t chunk_size = 64ull << 10) {
+[[nodiscard]] result<uint64_t> copy(R& src, W& dst, size_t chunk_size = kDefaultBufferSize) {
 	std::vector<std::byte> buf(chunk_size > 0 ? chunk_size : 4096);
 	uint64_t total = 0;
 	while (true) {

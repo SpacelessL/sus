@@ -1,8 +1,8 @@
 #include "sus.hpp"
+#include "sus/test.hpp"
 #include "sus/internal/mpsc_queue.hpp"
 
 #include <array>
-#include <cassert>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -24,8 +24,6 @@
 #endif
 
 std::string sus_test_format_from_log_tu(const std::vector<int>& v);
-
-#define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #cond); std::abort(); } } while (false)
 
 using namespace spaceless;
 
@@ -193,65 +191,374 @@ struct spaceless::ser::codec<MoveOnlyWire> {
 	static MoveOnlyWire from_wire(int v) { return MoveOnlyWire(v); }
 };
 
-static void test_core_utilities() {
-	static_assert(is_bit_flags_v<PermAlias>);
-	static_assert(is_bit_flags_v<const Perm>);
-	static_assert(enum_type_name<PermAlias>() == "Perm");
-	CHECK(!enum_flags_cast<Perm>("read |").has_value());
-	CHECK(!enum_flags_cast<Perm>("| read").has_value());
-	CHECK(enum_flags_cast<Perm>("read | write").value() == (Perm::read | Perm::write));
-	CHECK(!enum_cast<SmallUnscoped>(100).has_value());
-	CHECK(enum_cast<SmallUnscoped>(1).value() == sm_one);
-	CHECK(enum_flags_name(NoZeroFlags(0)) == "0");
-	CHECK(enum_flags_cast<NoZeroFlags>("0").value() == NoZeroFlags(0));
+namespace {
 
-	int sg_hits = 0;
-	auto fn = [&] { ++sg_hits; };
-	{
-		auto g1 = scope_guard(fn);
-		auto g2 = std::move(g1);
+struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests> {
+	int setup_value = 0;
+
+	void setup() { setup_value = 42; }
+	void teardown() { setup_value = -1; }
+
+	[[=ut::ignore]] void ignored_helper(int v) { setup_value = v; }
+
+	void enum_reflection() {
+		static_assert(is_bit_flags_v<PermAlias>);
+		static_assert(is_bit_flags_v<const Perm>);
+		static_assert(enum_type_name<PermAlias>() == "Perm");
+		CHECK(setup_value == 42);
+		CHECK(!enum_flags_cast<Perm>("read |").has_value());
+		CHECK(!enum_flags_cast<Perm>("| read").has_value());
+		CHECK(enum_flags_cast<Perm>("read | write").value() == (Perm::read | Perm::write));
+		CHECK(!enum_cast<SmallUnscoped>(100).has_value());
+		CHECK(enum_cast<SmallUnscoped>(1).value() == sm_one);
+		CHECK(enum_flags_name(NoZeroFlags(0)) == "0");
+		CHECK(enum_flags_cast<NoZeroFlags>("0").value() == NoZeroFlags(0));
 	}
-	CHECK(sg_hits == 1);
 
-	accumulator<double> acc;
-	acc += 1e16;
-	acc += 1.0;
-	acc += -1e16;
-	CHECK(static_cast<double>(acc) == 1.0);
-	acc += std::numeric_limits<double>::infinity();
-	CHECK(std::isinf(static_cast<double>(acc)));
+	void scope_guard_and_math() {
+		int sg_hits = 0;
+		auto fn = [&] { ++sg_hits; };
+		{
+			auto g1 = scope_guard(fn);
+			auto g2 = std::move(g1);
+		}
+		CHECK(sg_hits == 1);
 
-	rate_limited_counter rc;
-	CHECK(rc.update(std::numeric_limits<int64_t>::lowest(), 10).value().index == 1);
-	CHECK(!rc.update(std::numeric_limits<int64_t>::lowest() + 5, 10).has_value());
-	CHECK(rc.update(std::numeric_limits<int64_t>::lowest() + 10, 10).value().index == 2);
+		accumulator<double> acc;
+		acc += 1e16;
+		acc += 1.0;
+		acc += -1e16;
+		CHECK(static_cast<double>(acc) == approx(1.0));
+		acc += std::numeric_limits<double>::infinity();
+		CHECK(std::isinf(static_cast<double>(acc)));
 
-	auto pb = std::make_shared<progress_bar>(100.0);
-	pb->set_range(0, 100);
-	auto sp = pb->sub(50);
-	sp->set_range(0, 10);
-	sp->set(5);
-	CHECK(sp->value() == 5.0 && pb->value() == 25.0);
-	sp->set_range(3, 3);
-	sp->add(1);
-	CHECK(std::isfinite(pb->value()));
-	pb->set_text("job");
-	CHECK(pb->text() == "job");
-	CHECK(format_bytes(1536) == "1.50 KB");
-	CHECK(format_si(2500) == "2.50k");
-	CHECK(format_duration(std::chrono::duration<double>(125.0), 2, true) == "2m05s");
+		rate_limited_counter rc;
+		CHECK(rc.update(std::numeric_limits<int64_t>::lowest(), 10).value().index == 1);
+		CHECK(!rc.update(std::numeric_limits<int64_t>::lowest() + 5, 10).has_value());
+		CHECK(rc.update(std::numeric_limits<int64_t>::lowest() + 10, 10).value().index == 2);
 
-	console::style st = console::style{}.fg(console::color::cyan).bold();
-	std::string styled_str = std::format("{}", console::styled("hello", st, console::mode::always));
-	CHECK(console::strip_ansi(styled_str) == "hello");
-	CHECK(console::visible_width(styled_str) == 5);
-	CHECK(console::visible_width("├─ ████░") == 8);
-	std::string trunc = console::truncate(styled_str, 3);
-	CHECK(console::strip_ansi(trunc) == "hel");
-	CHECK(trunc.ends_with(console::reset_sgr));
+		int r1 = 10, r2 = 20;
+		for (int& r : make_reference_range(r1, r2)) r += 1;
+		CHECK(r1 == 11);
+		CHECK(r2 == 21);
+	}
 
-	{
+	void time_and_formatting() {
+		auto ts = format_local_time(std::chrono::system_clock::now());
+		CHECK(ts.size() == 15);
+		CHECK(ts[8] == '-');
+		std::string huge_fmt(200, 'X');
+		CHECK(format_local_time(std::chrono::system_clock::now(), huge_fmt.c_str()).empty());
+		CHECK(format_bytes(1536) == "1.50 KB");
+		CHECK(format_si(2500) == "2.50k");
+		CHECK(format_duration(std::chrono::duration<double>(125.0), 2, true) == "2m05s");
+		CHECK(format_duration(std::chrono::duration<double>(1e20), 2, true) == "1.00e+20s");
+	}
+
+	void mpsc_queue_safety() {
+		mpsc_queue<ThrowOnZero> q(4);
+		CHECK_THROWS_AS(q.enqueue(0), std::runtime_error);
+		q.enqueue(42);
+		CHECK(q.try_dequeue().value().v == 42);
+		CHECK_THROWS_AS(mpsc_queue<int>(1), assert_error);
+
+		mpsc_queue<int> fq(2);
+		CHECK(fq.try_enqueue(1));
+		CHECK(fq.try_enqueue(2));
+		CHECK(!fq.try_enqueue(3));
+		CHECK(fq.try_dequeue().value() == 1);
+		CHECK(fq.try_enqueue(3));
+	}
+
+	void debug_macros_and_structural_diff() {
+		int x = -1, y = 2;
+		try {
+			spaceless::detail::scoped_expect_throw et;
+			ASSERT(x > y);
+			CHECK(false);
+		}
+		catch (const assert_error& e) {
+			CHECK(std::string_view(e.what()).find("-1 > 2") != std::string_view::npos);
+		}
+
+		Derived d1{ { 7, "alpha" }, 1.5 };
+		Derived d2{ { 7, "beta" }, 2.5 };
+		try {
+			spaceless::detail::scoped_expect_throw et;
+			ASSERT(d1 == d2);
+			CHECK(false);
+		}
+		catch (const assert_error& e) {
+			std::string_view msg = e.what();
+			CHECK(msg.find(".tag:") != std::string_view::npos);
+			CHECK(msg.find(".score:") != std::string_view::npos);
+			CHECK(msg.find(".base_id:") == std::string_view::npos);
+		}
+
+		int calls = 0;
+		auto bump = [&] { return ++calls; };
+		ASSERT(bump() == 1);
+		CHECK(calls == 1);
+		ASSERT(x < 0 && bump() == 2);
+		CHECK(calls == 2);
+
+		std::vector<int> v{ 1, 2, 3 };
+		CHECK(sus_test_format_from_log_tu(v) == SHOW(v));
+		static_assert(type_name<Packed>().ends_with("Packed"));
+		CHECK(SHOW_TYPE(x) == "type(x):\tint");
+		CHECK(DBG(std::string("temp_dbg_val")) == "temp_dbg_val");
+	}
+};
+
+struct [[=ut::tag("io")]] io_tests : ut::suite<io_tests> {
+	void buffer_and_flaky_writer() {
+		static_assert(io::BufferedByteWriter<io::buffered_writer<io::file_writer>>);
+		static_assert(io::ContiguousByteReader<io::buffered_reader<io::file_reader>>);
+		static_assert(!std::constructible_from<io::any_writer, io::string_writer&>);
+		static_assert(!std::constructible_from<io::any_reader, io::span_reader&>);
+		static_assert(std::constructible_from<io::any_writer, io::writer_ref>);
+		static_assert(std::constructible_from<io::any_reader, io::reader_ref>);
+
+		io::buffer_writer bw;
+		REQUIRE(bw.write("abcdefgh").has_value());
+		for (int i = 0; i < 5; ++i)
+			REQUIRE(bw.write(bw.data()).has_value());
+		CHECK(bw.size() == 8 * 32);
+
+		FlakyWriter fw;
+		{
+			io::buffered_writer bfw(fw, 32);
+			REQUIRE(bfw.write("retry_me").has_value());
+			CHECK(!bfw.flush().has_value());
+			CHECK(bfw.pending().size() == 8);
+			fw.fail = false;
+			REQUIRE(bfw.flush().has_value());
+			CHECK(fw.out == "retry_me");
+		}
+	}
+
+	void files_and_pipelines() {
+		auto tmp = platform::create_temp_file("sus_unit_", ".bin");
+		REQUIRE(tmp.handle.valid());
+		SCOPE_EXIT([&] { std::filesystem::remove(tmp.path); });
+
+		{
+			auto w = io::file_writer::adopt(std::move(tmp.handle));
+			REQUIRE(w.write("line1\nline2\r\nline3").has_value());
+		}
+		CHECK(io::read_file_string(tmp.path).value() == "line1\nline2\r\nline3");
+
+		{
+			auto fin = io::file_reader(tmp.path) | io::buffered(8);
+			std::string line;
+			CHECK(io::read_line(fin, line).value() && line == "line1");
+			CHECK(io::read_line(fin, line).value() && line == "line2");
+			CHECK(io::read_line(fin, line).value() && line == "line3");
+			CHECK(!io::read_line(fin, line).value());
+		}
+
+		{
+			auto fout = xor_enc(0x5A) | io::buffered(16) | io::file_writer(tmp.path);
+			REQUIRE(fout.write("standalone_io_pipe").has_value());
+			REQUIRE(fout.finish().has_value());
+
+			auto fin = io::file_reader(tmp.path) | io::buffered(16) | xor_dec(0x5A);
+			CHECK(io::read_all_string(fin).value() == "standalone_io_pipe");
+		}
+
+		io::string_writer sw;
+		auto& sw_ref = (io::identity_adaptor() | sw);
+		CHECK(&sw_ref == &sw);
+		io::any_writer aw{ io::writer_ref(sw) };
+		REQUIRE(aw.write("via_ref").has_value());
+		CHECK(sw.str() == "via_ref");
+	}
+};
+
+struct [[=ut::tag("ser")]] serialize_tests : ut::suite<serialize_tests> {
+private:
+	RichItem make_rich() {
+		return RichItem{ 42, "hi", { std::byte(1), std::byte(2) }, { 3, 4 }, { { 10, "ten" } }, std::string("ok"), Packed{ 5, 6 } };
+	}
+
+public:
+	void binary_and_reflection() {
+		static_assert(!ser::is_bitwise_serializable<RefStruct>());
+		static_assert(!ser::is_bitwise_serializable<BitfieldStruct>());
+		static_assert(!ser::is_bitwise_serializable<long double>());
+		static_assert(!ser::is_bitwise_serializable<SmallUnscoped>());
+		static_assert(!ser::is_bitwise_serializable<BoolEnum>());
+		static_assert(!ser::is_bitwise_serializable<std::array<int, 0>>());
+		static_assert(ser::is_bitwise_serializable<Packed>());
+
+		std::array<int, 0> zarr{};
+		(void)ser::from_binary<std::array<int, 0>>(ser::to_binary(zarr).value()).value();
+
+		std::vector<long double> ldv{ 1.5L, 2.25L };
+		auto ldl = ser::from_binary<std::list<long double>>(ser::to_binary(ldv).value()).value();
+		CHECK(ldl.size() == 2);
+		CHECK(ldl.front() == 1.5L);
+		CHECK(ldl.back() == 2.25L);
+
+		CHECK(ser::from_binary<BoolEnum>(ser::to_binary(BoolEnum::on).value()).value() == BoolEnum::on);
+
+		Derived d{ { 7, "base_ok" }, 9.5 };
+		auto db = ser::to_binary(d, { .embed_schema = true }).value();
+		CHECK(ser::from_binary<Derived>(db).value() == d);
+		CHECK(ser::read_binary_schema(db).has_value());
+		CHECK(ser::from_json<Derived>(ser::to_json(d).value()).value() == d);
+		CHECK(std::format("{}", d).find("base_id: 7") != std::string::npos);
+
+		auto ri = make_rich();
+		CHECK(ser::from_binary<RichItem>(ser::to_binary(ri, { .embed_schema = true }).value()).value() == ri);
+		CHECK(ser::from_json<RichItem>(ser::to_json(ri, { .pretty = true }).value()).value() == ri);
+
+		std::vector<std::byte> trunc_pkt = {
+			std::byte('S'), std::byte('U'), std::byte('S'), std::byte('B'),
+			std::byte(1), std::byte(0),
+			std::byte(0x80), std::byte(0x80), std::byte(0x80), std::byte(0x60),
+		};
+		CHECK(ser::from_binary<std::string>(trunc_pkt).error().code == ser::errc::eof);
+
+		std::pair<std::string, std::string> bigp{ std::string(100, 'a'), std::string(100, 'b') };
+		auto bigp_bin = ser::to_binary(bigp).value();
+		CHECK(ser::from_binary<decltype(bigp)>(bigp_bin, { .max_allocation_bytes = 150 }).error().code == ser::errc::limit_exceeded);
+	}
+
+	void json_and_text_strictness() {
+		using Var = std::variant<int, std::string>;
+		CHECK(std::get<std::string>(ser::from_json<Var>(R"({"value":"rev","index":1})").value()) == "rev");
+		CHECK(!ser::from_json<int>("01").has_value());
+		CHECK(!ser::from_json<double>("1.").has_value());
+		CHECK(!ser::from_json<double>(".5").has_value());
+		CHECK(!ser::from_json<Packed>(R"({"a":1,"b":2,"ignored":+})").has_value());
+		CHECK(!ser::from_json<Var>(R"({"index":0,"value":1,})").has_value());
+		CHECK(!ser::from_json<std::string>(R"("\uDC00")").has_value());
+		CHECK(ser::from_json<NoZeroFlags>(ser::to_json(NoZeroFlags(0)).value()).value() == NoZeroFlags(0));
+
+		CHECK_THROWS_AS((void)std::format("{}", ser::as_json(std::numeric_limits<double>::quiet_NaN())), std::format_error);
+		CHECK(ser::to_text(std::string("a\x1b""b")) == R"("a\x1bb")");
+
+		auto saved_pipe = ser::write(std::string("owned_temp_for_pipe")) | ser::json();
+		CHECK((std::move(saved_pipe) | ser::to_string()).value() == "\"owned_temp_for_pipe\"");
+	}
+
+	void stream_pipelines_and_any() {
+		auto ri = make_rich();
+		auto tmp = platform::create_temp_file("sus_ser_", ".bin");
+		tmp.handle.reset();
+		SCOPE_EXIT([&] { std::filesystem::remove(tmp.path); });
+
+		REQUIRE((ser::write(ri) | ser::binary() | xor_enc(0x33) | io::buffered(32) | io::file_writer(tmp.path)).has_value());
+		auto ri2 = (io::file_reader(tmp.path) | io::buffered(32) | xor_dec(0x33) | ser::binary() | ser::read<RichItem>()).value();
+		CHECK(ri == ri2);
+
+		for (ser::any_format fmt : { ser::any_format(ser::binary()), ser::any_format(ser::json()) }) {
+			{
+				ser::any_serializer s(fmt, io::buffered() | io::file_writer(tmp.path));
+				REQUIRE(s.write(ri).has_value());
+				REQUIRE(s.finish().has_value());
+			}
+			{
+				ser::any_deserializer dec(fmt, io::file_reader(tmp.path) | io::buffered());
+				CHECK(dec.read<RichItem>().value() == ri);
+			}
+		}
+
+		spaceless::any sa = ns_alpha::State{ 11 };
+		spaceless::any sb = ns_beta::State{ "beta" };
+		CHECK(sa.type_name() == "ns_alpha::State");
+		CHECK(sb.type_name() == "ns_beta::State");
+		CHECK(ser::from_binary<spaceless::any>(ser::to_binary(sa).value()).value() == sa);
+		CHECK(ser::from_json<spaceless::any>(ser::to_json(sb).value()).value() == sb);
+
+		register_any_type<CustomWireId>();
+		CHECK(ser::from_json<spaceless::any>(R"({"$type":"sus.test.custom.v1","$value":{"v":55}})").value().as<CustomWireId>() == CustomWireId{ 55 });
+
+		spaceless::any self = std::string("self_assign_long_string_payload_for_heap");
+		self = self.as<std::string>();
+		CHECK(self.as<std::string>() == "self_assign_long_string_payload_for_heap");
+
+		unique_any ua;
+		ua.emplace<MoveOnlyWire>(88);
+		auto ua_bin = ser::to_binary(ua).value();
+		CHECK(ser::from_binary<unique_any>(ua_bin).value().as<MoveOnlyWire>().x == 88);
+		CHECK(!ser::from_binary<spaceless::any>(ua_bin).has_value());
+	}
+
+	void cli_roundtrip() {
+		CliCfg cfg;
+		cfg.cmd = BuildCmd{ 8, "-weird.cpp" };
+		cfg.color = false;
+		cfg.port = 9090;
+		cfg.secret = "my_secret";
+		cfg.timeout = std::chrono::nanoseconds(15000);
+		auto argv = ser::to_argv(cfg);
+		std::vector<std::string_view> sv(argv.begin(), argv.end());
+		CHECK(arg::parse<CliCfg>(sv).value() == cfg);
+
+		CliCfg ov = cfg;
+		std::vector<std::string_view> ov_args = { "-p=7777", "BuildCmd", "-j=16" };
+		REQUIRE(arg::parse_overlay(ov, ov_args).has_value());
+		CHECK(ov.port == 7777);
+		CHECK(std::get<BuildCmd>(ov.cmd).jobs == 16);
+		CHECK(std::get<BuildCmd>(ov.cmd).file == "-weird.cpp");
+		std::vector<std::string_view> huge_dur = { "--timeout=10000000000s", "run" };
+		CHECK(!arg::parse<CliCfg>(huge_dur).has_value());
+	}
+
+	void bench_binary_rich_item() {
+		auto ri = make_rich();
+		auto encoded = ser::to_binary(ri).value();
+		measure([&] { do_not_optimize(ser::to_binary(ri)); }, { .warmup_time = 0.01, .min_time = 0.05, .samples = 8, .bytes_per_iter = encoded.size() }, "encode");
+		measure([&] { do_not_optimize(ser::from_binary<RichItem>(encoded)); }, { .warmup_time = 0.01, .min_time = 0.05, .samples = 8, .bytes_per_iter = encoded.size() }, "decode");
+	}
+};
+
+struct [[=ut::tag("console"), =ut::serial]] console_and_progress_tests : ut::suite<console_and_progress_tests> {
+	console::init_option prev_opts;
+
+	void setup() { prev_opts = console::options(); }
+	void teardown() { console::set_options(prev_opts); }
+
+	void ansi_styling_and_truncation() {
+		console::style st = console::style{}.fg(console::color::cyan).bold();
+		std::string styled_str = std::format("{}", console::styled("hello", st, console::mode::always));
+		CHECK(console::strip_ansi(styled_str) == "hello");
+		CHECK(console::visible_width(styled_str) == 5);
+		CHECK(console::visible_width("├─ ████░") == 8);
+		std::string trunc = console::truncate(styled_str, 3);
+		CHECK(console::strip_ansi(trunc) == "hel");
+		CHECK(trunc.ends_with(console::reset_sgr));
+
+		auto saved_styled = console::styled(std::string("owned_temp_styled_string_payload"), st, console::mode::always);
+		CHECK(console::strip_ansi(std::format("{}", saved_styled)) == "owned_temp_styled_string_payload");
+		std::string self_alias = "alias_me";
+		console::append_styled(self_alias, self_alias, st, console::mode::always);
+		CHECK(console::strip_ansi(self_alias) == "alias_mealias_me");
+
+		std::string osc8 = "\033]8;;https://example.com\033\\abcdef\033]8;;\033\\";
+		std::string osc8_trunc = console::truncate(osc8, 3);
+		CHECK(console::strip_ansi(osc8_trunc) == "abc");
+		CHECK(osc8_trunc.find("\033]8;;\033\\") != std::string::npos);
+	}
+
+	void progress_hierarchy_and_safety() {
 		console::set_options({ .color = console::mode::never, .unicode = console::mode::always, .live = console::mode::never });
+
+		auto pb = std::make_shared<progress_bar>(100.0);
+		pb->set_range(0, 100);
+		auto sp = pb->sub(50);
+		sp->set_range(0, 10);
+		sp->set(5);
+		CHECK(sp->value() == 5.0);
+		CHECK(pb->value() == 25.0);
+		sp->set_range(3, 3);
+		sp->add(1);
+		CHECK(std::isfinite(pb->value()));
+		pb->set_text("job");
+		CHECK(pb->text() == "job");
+
 		auto prog = make_progress("Download", 100.0, { .unit = progress_unit::bytes, .log_on_finish = false });
 		auto sub1 = prog->sub(50.0, "shard-0");
 		auto sub2 = prog->sub(50.0, "shard-1");
@@ -260,17 +567,21 @@ static void test_core_utilities() {
 		sub1->add(25.0);
 		sub2->add(50.0);
 		auto snap = prog->snapshot();
-		CHECK(snap.value == 75.0 && snap.children.size() == 2);
+		CHECK(snap.value == 75.0);
+		CHECK(snap.children.size() == 2);
+
 		std::vector<std::string> rendered;
 		render_progress_snapshot(snap, {}, 100, 0, true, rendered);
 		CHECK(rendered.size() == 3);
 		CHECK(rendered[0].find("Download") != std::string::npos);
 		CHECK(rendered[1].find("shard-0") != std::string::npos);
 		CHECK(rendered[2].find("shard-1") != std::string::npos);
+
 		sub2->finish();
 		rendered.clear();
 		render_progress_snapshot(prog->snapshot(), {}, 100, 1, true, rendered);
 		CHECK(rendered.size() == 2);
+
 		prog->pause();
 		CHECK(prog->paused());
 		prog->resume();
@@ -296,29 +607,12 @@ static void test_core_utilities() {
 		}
 		CHECK(moved_bar->state() == progress_state::cancelled);
 
-		bool stack_sub_threw = false;
-		try {
-			progress_bar stack_parent;
-			(void)stack_parent.sub(1.0);
-		}
-		catch (const std::bad_weak_ptr&) { stack_sub_threw = true; }
-		CHECK(stack_sub_threw);
+		progress_bar stack_parent;
+		CHECK_THROWS_AS((void)stack_parent.sub(1.0), std::bad_weak_ptr);
 
 		const progress_bar const_pb;
 		CHECK(const_pb.snapshot().fraction == 0.0);
 
-		auto saved_styled = console::styled(std::string("owned_temp_styled_string_payload"), st, console::mode::always);
-		CHECK(console::strip_ansi(std::format("{}", saved_styled)) == "owned_temp_styled_string_payload");
-		std::string self_alias = "alias_me";
-		console::append_styled(self_alias, self_alias, st, console::mode::always);
-		CHECK(console::strip_ansi(self_alias) == "alias_mealias_me");
-
-		std::string osc8 = "\033]8;;https://example.com\033\\abcdef\033]8;;\033\\";
-		std::string osc8_trunc = console::truncate(osc8, 3);
-		CHECK(console::strip_ansi(osc8_trunc) == "abc");
-		CHECK(osc8_trunc.find("\033]8;;\033\\") != std::string::npos);
-
-		CHECK(format_duration(std::chrono::duration<double>(1e20), 2, true) == "1.00e+20s");
 		progress_snapshot weird;
 		weird.value = std::numeric_limits<double>::quiet_NaN();
 		weird.fraction = std::numeric_limits<double>::quiet_NaN();
@@ -344,8 +638,22 @@ static void test_core_utilities() {
 				}
 			});
 		}
-		CHECK(std::abs(conc_parent->value() - conc_child->value()) < 1e-6);
+		CHECK(conc_parent->value() == approx(conc_child->value()));
 
+		progress_group grp({ .unit = progress_unit::bytes, .log_on_finish = false });
+		auto g1 = grp.add("task-a", 10.0);
+		auto g2 = grp.add_spinner("task-b");
+		CHECK(g1->unit() == progress_unit::bytes);
+		CHECK(g2->indeterminate());
+		std::weak_ptr<progress_bar> w1 = g1.shared();
+		g1 = progress_ptr();
+		CHECK(!w1.expired());
+		grp.finish_all();
+		CHECK(w1.expired());
+		CHECK(g2->done());
+	}
+
+	void live_slot_reentrancy_and_state() {
 		auto inner_slot = std::make_shared<console::live_slot>(console::create_live_slot());
 		auto outer_slot = console::create_live_slot([inner_slot](int, std::vector<std::string>&) {});
 		inner_slot.reset();
@@ -361,273 +669,41 @@ static void test_core_utilities() {
 		console::refresh_live();
 		CHECK(last_tick == 2);
 		mut_slot.close();
-		console::set_options({ .color = console::mode::never, .unicode = console::mode::always, .live = console::mode::never });
-
-		mpsc_queue<int> fq(2);
-		CHECK(fq.try_enqueue(1));
-		CHECK(fq.try_enqueue(2));
-		CHECK(!fq.try_enqueue(3));
-		CHECK(fq.try_dequeue().value() == 1);
-		CHECK(fq.try_enqueue(3));
-
-		progress_group grp({ .unit = progress_unit::bytes, .log_on_finish = false });
-		auto g1 = grp.add("task-a", 10.0);
-		auto g2 = grp.add_spinner("task-b");
-		CHECK(g1->unit() == progress_unit::bytes);
-		CHECK(g2->indeterminate());
-		std::weak_ptr<progress_bar> w1 = g1.shared();
-		g1 = progress_ptr();
-		CHECK(!w1.expired());
-		grp.finish_all();
-		CHECK(w1.expired());
-		CHECK(g2->done());
 	}
+};
 
-	int r1 = 10, r2 = 20;
-	for (int& r : make_reference_range(r1, r2)) r += 1;
-	CHECK(r1 == 11 && r2 == 21);
+struct [[=ut::tag("logging"), =ut::serial]] logging_tests : ut::suite<logging_tests> {
+	void multithreaded_and_rate_limit() {
+		auto sl = std::make_unique<ReentrantSyncLogger>();
+		auto* sl_ptr = sl.get();
+		logging::register_sync_logger(std::move(sl));
 
-	auto ts = format_local_time(std::chrono::system_clock::now());
-	CHECK(ts.size() == 15 && ts[8] == '-');
-	std::string huge_fmt(200, 'X');
-	CHECK(format_local_time(std::chrono::system_clock::now(), huge_fmt.c_str()).empty());
+		static io::string_writer sw;
+		logging::register_logger(log_sink() | log_format_single_line() | io::buffered() | sw);
 
-	mpsc_queue<ThrowOnZero> q(4);
-	try { q.enqueue(0); CHECK(false); }
-	catch (const std::runtime_error&) {}
-	q.enqueue(42);
-	CHECK(q.try_dequeue().value().v == 42);
-	bool cap1_threw = false;
-	try { mpsc_queue<int> bad(1); }
-	catch (const assert_error&) { cap1_threw = true; }
-	CHECK(cap1_threw);
-
-	int x = -1, y = 2;
-	try { ASSERT(x > y); CHECK(false); }
-	catch (const assert_error& e) {
-		CHECK(std::string_view(e.what()).find("-1 > 2") != std::string_view::npos);
-	}
-	int calls = 0;
-	auto bump = [&] { return ++calls; };
-	ASSERT(bump() == 1);
-	CHECK(calls == 1);
-	ASSERT(x < 0 && bump() == 2);
-	CHECK(calls == 2);
-
-	std::vector<int> v{ 1, 2, 3 };
-	CHECK(sus_test_format_from_log_tu(v) == SHOW(v));
-	static_assert(type_name<Packed>().ends_with("Packed"));
-	CHECK(SHOW_TYPE(x) == "type(x):\tint");
-	CHECK(DBG(std::string("temp_dbg_val")) == "temp_dbg_val");
-}
-
-static void test_io_and_platform() {
-	static_assert(io::BufferedByteWriter<io::buffered_writer<io::file_writer>>);
-	static_assert(io::ContiguousByteReader<io::buffered_reader<io::file_reader>>);
-	static_assert(!std::constructible_from<io::any_writer, io::string_writer&>);
-	static_assert(!std::constructible_from<io::any_reader, io::span_reader&>);
-	static_assert(std::constructible_from<io::any_writer, io::writer_ref>);
-	static_assert(std::constructible_from<io::any_reader, io::reader_ref>);
-
-	io::buffer_writer bw;
-	CHECK(bw.write("abcdefgh").has_value());
-	for (int i = 0; i < 5; ++i)
-		CHECK(bw.write(bw.data()).has_value());
-	CHECK(bw.size() == 8 * 32);
-
-	FlakyWriter fw;
-	{
-		io::buffered_writer bfw(fw, 32);
-		CHECK(bfw.write("retry_me").has_value());
-		CHECK(!bfw.flush().has_value());
-		CHECK(bfw.pending().size() == 8);
-		fw.fail = false;
-		CHECK(bfw.flush().has_value());
-		CHECK(fw.out == "retry_me");
-	}
-
-	auto tmp = platform::create_temp_file("sus_unit_", ".bin");
-	CHECK(tmp.handle.valid());
-	{
-		auto w = io::file_writer::adopt(std::move(tmp.handle));
-		CHECK(w.write("line1\nline2\r\nline3").has_value());
-	}
-	CHECK(io::read_file_string(tmp.path).value() == "line1\nline2\r\nline3");
-
-	{
-		auto fin = io::file_reader(tmp.path) | io::buffered(8);
-		std::string line;
-		CHECK(io::read_line(fin, line).value() && line == "line1");
-		CHECK(io::read_line(fin, line).value() && line == "line2");
-		CHECK(io::read_line(fin, line).value() && line == "line3");
-		CHECK(!io::read_line(fin, line).value());
-	}
-
-	{
-		auto fout = xor_enc(0x5A) | io::buffered(16) | io::file_writer(tmp.path);
-		CHECK(fout.write("standalone_io_pipe").has_value());
-		CHECK(fout.finish().has_value());
-
-		auto fin = io::file_reader(tmp.path) | io::buffered(16) | xor_dec(0x5A);
-		CHECK(io::read_all_string(fin).value() == "standalone_io_pipe");
-	}
-
-	io::string_writer sw;
-	auto& sw_ref = (io::identity_adaptor() | sw);
-	CHECK(&sw_ref == &sw);
-	io::any_writer aw{ io::writer_ref(sw) };
-	CHECK(aw.write("via_ref").has_value());
-	CHECK(sw.str() == "via_ref");
-
-	std::filesystem::remove(tmp.path);
-}
-
-static void test_serialize_any_cli() {
-	static_assert(!ser::is_bitwise_serializable<RefStruct>());
-	static_assert(!ser::is_bitwise_serializable<BitfieldStruct>());
-	static_assert(!ser::is_bitwise_serializable<long double>());
-	static_assert(!ser::is_bitwise_serializable<SmallUnscoped>());
-	static_assert(!ser::is_bitwise_serializable<BoolEnum>());
-	static_assert(!ser::is_bitwise_serializable<std::array<int, 0>>());
-	static_assert(ser::is_bitwise_serializable<Packed>());
-
-	std::array<int, 0> zarr{};
-	(void)ser::from_binary<std::array<int, 0>>(ser::to_binary(zarr).value()).value();
-
-	std::vector<long double> ldv{ 1.5L, 2.25L };
-	auto ldl = ser::from_binary<std::list<long double>>(ser::to_binary(ldv).value()).value();
-	CHECK(ldl.size() == 2 && ldl.front() == 1.5L && ldl.back() == 2.25L);
-
-	CHECK(ser::from_binary<BoolEnum>(ser::to_binary(BoolEnum::on).value()).value() == BoolEnum::on);
-
-	Derived d;
-	d.base_id = 7;
-	d.tag = "base_ok";
-	d.score = 9.5;
-	auto db = ser::to_binary(d, { .embed_schema = true }).value();
-	CHECK(ser::from_binary<Derived>(db).value() == d);
-	CHECK(ser::read_binary_schema(db).has_value());
-	CHECK(ser::from_json<Derived>(ser::to_json(d).value()).value() == d);
-	CHECK(std::format("{}", d).find("base_id: 7") != std::string::npos);
-
-	RichItem ri{ 42, "hi", { std::byte(1), std::byte(2) }, { 3, 4 }, { { 10, "ten" } }, std::string("ok"), Packed{ 5, 6 } };
-	CHECK(ser::from_binary<RichItem>(ser::to_binary(ri, { .embed_schema = true }).value()).value() == ri);
-	CHECK(ser::from_json<RichItem>(ser::to_json(ri, { .pretty = true }).value()).value() == ri);
-
-	std::vector<std::byte> trunc_pkt = {
-		std::byte('S'), std::byte('U'), std::byte('S'), std::byte('B'),
-		std::byte(1), std::byte(0),
-		std::byte(0x80), std::byte(0x80), std::byte(0x80), std::byte(0x60),
-	};
-	CHECK(ser::from_binary<std::string>(trunc_pkt).error().code == ser::errc::eof);
-
-	std::pair<std::string, std::string> bigp{ std::string(100, 'a'), std::string(100, 'b') };
-	auto bigp_bin = ser::to_binary(bigp).value();
-	CHECK(ser::from_binary<decltype(bigp)>(bigp_bin, { .max_allocation_bytes = 150 }).error().code == ser::errc::limit_exceeded);
-
-	using Var = std::variant<int, std::string>;
-	CHECK(std::get<std::string>(ser::from_json<Var>(R"({"value":"rev","index":1})").value()) == "rev");
-	CHECK(!ser::from_json<int>("01").has_value());
-	CHECK(!ser::from_json<double>("1.").has_value());
-	CHECK(!ser::from_json<double>(".5").has_value());
-	CHECK(!ser::from_json<Packed>(R"({"a":1,"b":2,"ignored":+})").has_value());
-	CHECK(!ser::from_json<Var>(R"({"index":0,"value":1,})").has_value());
-	CHECK(!ser::from_json<std::string>(R"("\uDC00")").has_value());
-	CHECK(ser::from_json<NoZeroFlags>(ser::to_json(NoZeroFlags(0)).value()).value() == NoZeroFlags(0));
-
-	bool nan_threw = false;
-	try { (void)std::format("{}", ser::as_json(std::numeric_limits<double>::quiet_NaN())); }
-	catch (const std::format_error&) { nan_threw = true; }
-	CHECK(nan_threw);
-	CHECK(ser::to_text(std::string("a\x1b""b")) == R"("a\x1bb")");
-
-	auto saved_pipe = ser::write(std::string("owned_temp_for_pipe")) | ser::json();
-	CHECK((std::move(saved_pipe) | ser::to_string()).value() == "\"owned_temp_for_pipe\"");
-
-	auto tmp = platform::create_temp_file("sus_ser_", ".bin");
-	tmp.handle.reset();
-	CHECK((ser::write(ri) | ser::binary() | xor_enc(0x33) | io::buffered(32) | io::file_writer(tmp.path)).has_value());
-	auto ri2 = (io::file_reader(tmp.path) | io::buffered(32) | xor_dec(0x33) | ser::binary() | ser::read<RichItem>()).value();
-	CHECK(ri == ri2);
-
-	for (ser::any_format fmt : { ser::any_format(ser::binary()), ser::any_format(ser::json()) }) {
-		{
-			ser::any_serializer s(fmt, io::buffered() | io::file_writer(tmp.path));
-			CHECK(s.write(ri).has_value());
-			CHECK(s.finish().has_value());
+		std::vector<std::jthread> threads;
+		for (int t = 0; t < 4; ++t) {
+			threads.emplace_back([t] {
+				for (int i = 0; i < 100; ++i)
+					LOG(info)("mt_{}_{}", t, i);
+			});
 		}
-		{
-			ser::any_deserializer dec(fmt, io::file_reader(tmp.path) | io::buffered());
-			CHECK(dec.read<RichItem>().value() == ri);
-		}
+		threads.clear();
+
+		for (int i = 0; i < 10; ++i)
+			LOG(info, every(2), first(3))("rl_{}", i);
+
+		logging::flush();
+		CHECK(sl_ptr->flushed >= 1);
+		CHECK(sl_ptr->count >= 400);
+		CHECK(sw.str().find("mt_3_99") != std::string::npos);
+		CHECK(sw.str().find("rl_0") != std::string::npos);
+		CHECK(sw.str().find("rl_1") == std::string::npos);
+		CHECK(sw.str().find("rl_4") != std::string::npos);
+		CHECK(sw.str().find("rl_6") == std::string::npos);
 	}
-	std::filesystem::remove(tmp.path);
+};
 
-	spaceless::any sa = ns_alpha::State{ 11 };
-	spaceless::any sb = ns_beta::State{ "beta" };
-	CHECK(sa.type_name() == "ns_alpha::State" && sb.type_name() == "ns_beta::State");
-	CHECK(ser::from_binary<spaceless::any>(ser::to_binary(sa).value()).value() == sa);
-	CHECK(ser::from_json<spaceless::any>(ser::to_json(sb).value()).value() == sb);
-
-	register_any_type<CustomWireId>();
-	CHECK(ser::from_json<spaceless::any>(R"({"$type":"sus.test.custom.v1","$value":{"v":55}})").value().as<CustomWireId>() == CustomWireId{ 55 });
-
-	spaceless::any self = std::string("self_assign_long_string_payload_for_heap");
-	self = self.as<std::string>();
-	CHECK(self.as<std::string>() == "self_assign_long_string_payload_for_heap");
-
-	unique_any ua;
-	ua.emplace<MoveOnlyWire>(88);
-	auto ua_bin = ser::to_binary(ua).value();
-	CHECK(ser::from_binary<unique_any>(ua_bin).value().as<MoveOnlyWire>().x == 88);
-	CHECK(!ser::from_binary<spaceless::any>(ua_bin).has_value());
-
-	CliCfg cfg;
-	cfg.cmd = BuildCmd{ 8, "-weird.cpp" };
-	cfg.color = false;
-	cfg.port = 9090;
-	cfg.secret = "my_secret";
-	cfg.timeout = std::chrono::nanoseconds(15000);
-	auto argv = ser::to_argv(cfg);
-	std::vector<std::string_view> sv(argv.begin(), argv.end());
-	CHECK(arg::parse<CliCfg>(sv).value() == cfg);
-
-	CliCfg ov = cfg;
-	std::vector<std::string_view> ov_args = { "-p=7777", "BuildCmd", "-j=16" };
-	CHECK(arg::parse_overlay(ov, ov_args).has_value());
-	CHECK(ov.port == 7777 && std::get<BuildCmd>(ov.cmd).jobs == 16 && std::get<BuildCmd>(ov.cmd).file == "-weird.cpp");
-	std::vector<std::string_view> huge_dur = { "--timeout=10000000000s", "run" };
-	CHECK(!arg::parse<CliCfg>(huge_dur).has_value());
-}
-
-static void test_logging() {
-	auto sl = std::make_unique<ReentrantSyncLogger>();
-	auto* sl_ptr = sl.get();
-	logging::register_sync_logger(std::move(sl));
-
-	static io::string_writer sw;
-	logging::register_logger(log_sink() | log_format_single_line() | io::buffered() | sw);
-
-	std::vector<std::jthread> threads;
-	for (int t = 0; t < 4; ++t) {
-		threads.emplace_back([t] {
-			for (int i = 0; i < 100; ++i)
-				LOG(info)("mt_{}_{}", t, i);
-		});
-	}
-	threads.clear();
-
-	for (int i = 0; i < 10; ++i)
-		LOG(info, every(2), first(3))("rl_{}", i);
-
-	logging::flush();
-	CHECK(sl_ptr->flushed >= 1);
-	CHECK(sl_ptr->count >= 400);
-	CHECK(sw.str().find("mt_3_99") != std::string::npos);
-	CHECK(sw.str().find("rl_0") != std::string::npos);
-	CHECK(sw.str().find("rl_1") == std::string::npos);
-	CHECK(sw.str().find("rl_4") != std::string::npos);
-	CHECK(sw.str().find("rl_6") == std::string::npos);
 }
 
 #if !defined(_WIN32)
@@ -698,11 +774,5 @@ int main(int argc, char** argv) {
 		.crash_option = { .flags = crash::init_option::none, .dump_path = {}, .on_crash = {} },
 	});
 
-	test_core_utilities();
-	test_io_and_platform();
-	test_serialize_any_cli();
-	test_logging();
-
-	std::puts("ALL_SUS_TESTS_OK");
-	return 0;
+	return ut::run(argc, argv);
 }

@@ -35,6 +35,8 @@ add_library(sus
 	sus/time.cpp
 	sus/progress_bar.hpp
 	sus/progress_bar.cpp
+	sus/test.hpp
+	sus/test.cpp
 	sus.hpp
 	sus.cpp
 )

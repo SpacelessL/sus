@@ -318,7 +318,7 @@ status file_reader::read_exact(std::span<std::byte> dst) noexcept {
 }
 
 rotating_file_writer::rotating_file_writer(std::filesystem::path prefix, size_t max_file_size, std::string suffix, size_t buffer_size)
-	: prefix_(std::move(prefix)), suffix_(std::move(suffix)), max_file_size_(max_file_size), file_(buffer_size), retry_limiter_(1.0, 2.0, 60.0) {
+	: prefix_(std::move(prefix)), suffix_(std::move(suffix)), max_file_size_(max_file_size), file_(buffer_size), retry_limiter_(std::chrono::seconds(1), 2.0, std::chrono::seconds(60)) {
 	advance();
 }
 

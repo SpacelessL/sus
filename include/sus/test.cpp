@@ -22,6 +22,7 @@ std::vector<detail::test_case_entry>& registry() {
 struct active_run_ctx {
 	case_result* res = nullptr;
 	bool break_on_failure = false;
+	std::vector<std::string> scopes;
 	std::vector<std::string> notes;
 	bool last_failure_fatal = false;
 };
@@ -71,6 +72,7 @@ bool hook_on_failure(void* raw, bool fatal, std::string_view assertion, std::str
 		size_t slash = file.find_last_of("/\\");
 		f.file = std::string(slash == std::string_view::npos ? file : file.substr(slash + 1));
 		f.line = loc.line();
+		f.scopes = ctx->scopes;
 		f.notes = ctx->notes;
 		f.stacktrace = format_short_trace(trace);
 		ctx->res->failures.push_back(std::move(f));
@@ -142,6 +144,7 @@ case_result execute_one(const detail::test_case_entry& entry, bool break_on_fail
 			size_t slash = file.find_last_of("/\\");
 			f.file = std::string(slash == std::string_view::npos ? file : file.substr(slash + 1));
 			f.line = e.loc.line();
+			f.scopes = ctx.scopes;
 			f.notes = ctx.notes;
 			f.stacktrace = format_short_trace(e.trace);
 			res.failures.push_back(std::move(f));
@@ -151,26 +154,21 @@ case_result execute_one(const detail::test_case_entry& entry, bool break_on_fail
 		failure_record f;
 		f.assertion = "uncaught std::exception";
 		f.reason = e.what();
+		f.scopes = ctx.scopes;
 		f.notes = ctx.notes;
 		res.failures.push_back(std::move(f));
 	}
 	catch (...) {
 		failure_record f;
 		f.assertion = "uncaught unknown exception";
+		f.scopes = ctx.scopes;
 		f.notes = ctx.notes;
 		res.failures.push_back(std::move(f));
 	}
 
-	res.elapsed_ms = std::chrono::duration<double, std::milli>(sw.elapsed()).count();
+	res.elapsed = sw.elapsed();
 	res.passed = !res.skipped && res.failures.empty();
 	return res;
-}
-
-std::string format_ns(double ns) {
-	if (ns < 1e3) return std::format("{:.1f} ns", ns);
-	if (ns < 1e6) return std::format("{:.2f} us", ns * 1e-3);
-	if (ns < 1e9) return std::format("{:.2f} ms", ns * 1e-6);
-	return std::format("{:.3f} s", ns * 1e-9);
 }
 
 void print_case_report(const case_result& r, bool verbose, console::mode cmode) {
@@ -178,38 +176,15 @@ void print_case_report(const case_result& r, bool verbose, console::mode cmode) 
 	auto st_fail = console::style{}.fg(console::color::bright_red).bold();
 	auto st_skip = console::style{}.fg(console::color::yellow).bold();
 	auto st_dim = console::style{}.dim();
-	auto st_cyan = console::style{}.fg(console::color::cyan).bold();
 
 	if (r.passed) {
 		if (verbose || !r.benchmarks.empty()) {
 			std::string line = std::format("{} {} {}\n"
 				, console::styled("[PASS]", st_pass, cmode)
 				, r.full_name
-				, console::styled(std::format("({:.2f} ms)", r.elapsed_ms), st_dim, cmode));
+				, console::styled(std::format("({})", format_duration_short(r.elapsed)), st_dim, cmode));
 			if (!r.benchmarks.empty()) {
-				bool has_throughput = false;
-				for (const auto& b : r.benchmarks)
-					if (b.bytes_per_sec > 0.0) has_throughput = true;
-
-				std::vector<std::string> hdrs = { "Benchmark", "Median", "Mean", "Min", "P99", "Ops/s" };
-				if (has_throughput) hdrs.push_back("Throughput");
-				table tbl(std::move(hdrs));
-				for (size_t c = 1; c < tbl.headers().size(); ++c)
-					tbl.set_column_align(c, table_align::right);
-
-				for (const auto& b : r.benchmarks) {
-					std::string bname = b.name.empty() ? r.full_name : (r.full_name + " / " + b.name);
-					std::vector<table::cell> row;
-					row.emplace_back(table::cell(bname).with_style(st_cyan));
-					row.emplace_back(format_ns(b.median_ns));
-					row.emplace_back(format_ns(b.mean_ns));
-					row.emplace_back(format_ns(b.min_ns));
-					row.emplace_back(format_ns(b.p99_ns));
-					row.emplace_back(format_si(b.ops_per_sec) + "/s");
-					if (has_throughput)
-						row.emplace_back(b.bytes_per_sec > 0.0 ? (format_bytes(b.bytes_per_sec) + "/s") : std::string("--"));
-					tbl.add_row(std::move(row));
-				}
+				auto tbl = bench::results_to_table(r.benchmarks, r.full_name);
 				line += tbl.render({ .border = table_border::rounded, .color = cmode });
 				line.push_back('\n');
 			}
@@ -232,8 +207,16 @@ void print_case_report(const case_result& r, bool verbose, console::mode cmode) 
 	std::string out = std::format("{} {} {}\n"
 		, console::styled("[FAIL]", st_fail, cmode)
 		, console::styled(r.full_name, console::style{}.bold(), cmode)
-		, console::styled(std::format("({:.2f} ms)", r.elapsed_ms), st_dim, cmode));
+		, console::styled(std::format("({})", format_duration_short(r.elapsed)), st_dim, cmode));
 	for (const auto& f : r.failures) {
+		if (!f.scopes.empty()) {
+			out += "  scope: ";
+			for (size_t i = 0; i < f.scopes.size(); ++i) {
+				if (i > 0) out += " / ";
+				out += f.scopes[i];
+			}
+			out.push_back('\n');
+		}
 		if (!f.file.empty())
 			out += std::format("  at {}:{}\n", f.file, f.line);
 		out += std::format("  {}\n", console::styled(f.assertion, st_fail, cmode));
@@ -247,6 +230,19 @@ void print_case_report(const case_result& r, bool verbose, console::mode cmode) 
 	(void)console::write_output(out);
 }
 
+std::vector<bench::result> collect_all_benchmarks(const run_summary& summary) {
+	std::vector<bench::result> out;
+	for (const auto& c : summary.cases) {
+		for (const auto& b : c.benchmarks) {
+			bench::result copy = b;
+			if (copy.name.empty()) copy.name = c.full_name;
+			else copy.name = c.full_name + " / " + copy.name;
+			out.push_back(std::move(copy));
+		}
+	}
+	return out;
+}
+
 }
 
 namespace detail {
@@ -258,6 +254,37 @@ void register_case(test_case_entry entry) {
 void add_note(std::string note) {
 	if (t_active_ctx)
 		t_active_ctx->notes.push_back(std::move(note));
+}
+
+bool push_scope(std::string label) {
+	if (!t_active_ctx) return false;
+	t_active_ctx->scopes.push_back(std::move(label));
+	return true;
+}
+
+void pop_scope() noexcept {
+	if (t_active_ctx && !t_active_ctx->scopes.empty())
+		t_active_ctx->scopes.pop_back();
+}
+
+bool in_active_case() noexcept {
+	return t_active_ctx != nullptr;
+}
+
+void record_unexpected_exception(std::string_view assertion, std::string_view reason) {
+	if (t_active_ctx && t_active_ctx->res) {
+		failure_record f;
+		f.assertion = std::string(assertion);
+		f.reason = std::string(reason);
+		f.scopes = t_active_ctx->scopes;
+		f.notes = t_active_ctx->notes;
+		t_active_ctx->res->failures.push_back(std::move(f));
+	}
+}
+
+void consume_fatal_failure() noexcept {
+	if (t_active_ctx)
+		t_active_ctx->last_failure_fatal = false;
 }
 
 }
@@ -293,15 +320,14 @@ run_summary run(const cli_option& opt) {
 		return summary;
 	}
 
-	int repeats = std::max(1, opt.repeat);
-	size_t total_runs = selected.size() * static_cast<size_t>(repeats);
+	size_t repeats = std::max<size_t>(1, opt.repeat);
+	size_t total_runs = selected.size() * repeats;
 	summary.total = total_runs;
 	summary.cases.reserve(total_runs);
 
-	int workers = opt.jobs;
+	size_t workers = opt.jobs;
 	if (workers == 0)
-		workers = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-	if (workers < 1) workers = 1;
+		workers = std::max<size_t>(1, std::thread::hardware_concurrency());
 
 	bool use_bar = !opt.json && !opt.no_progress && console::live_enabled() && total_runs > 0;
 	progress_ptr bar;
@@ -327,7 +353,7 @@ run_summary run(const cli_option& opt) {
 		if (use_bar) bar->add(1.0);
 	};
 
-	for (int rep = 0; rep < repeats && !stop_requested.load(std::memory_order_acquire); ++rep) {
+	for (size_t rep = 0; rep < repeats && !stop_requested.load(std::memory_order_acquire); ++rep) {
 		std::vector<const detail::test_case_entry*> parallel_cases;
 		std::vector<const detail::test_case_entry*> serial_cases;
 		for (const auto* e : selected) {
@@ -339,10 +365,10 @@ run_summary run(const cli_option& opt) {
 
 		if (!parallel_cases.empty()) {
 			std::atomic_size_t next_idx{ 0 };
-			int nthreads = std::min(workers, static_cast<int>(parallel_cases.size()));
+			size_t nthreads = std::min(workers, parallel_cases.size());
 			std::vector<std::jthread> pool;
-			pool.reserve(static_cast<size_t>(nthreads));
-			for (int t = 0; t < nthreads; ++t) {
+			pool.reserve(nthreads);
+			for (size_t t = 0; t < nthreads; ++t) {
 				pool.emplace_back([&] {
 					while (!stop_requested.load(std::memory_order_acquire)) {
 						size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
@@ -360,7 +386,23 @@ run_summary run(const cli_option& opt) {
 	}
 
 	if (use_bar) bar->finish();
-	summary.elapsed_ms = std::chrono::duration<double, std::milli>(total_sw.elapsed()).count();
+	summary.elapsed = total_sw.elapsed();
+
+	auto all_benches = collect_all_benchmarks(summary);
+	if (!opt.save_baseline.empty() && !all_benches.empty()) {
+		if (auto sr = bench::save_baseline(opt.save_baseline, all_benches); !sr && !opt.json)
+			(void)console::write_output(std::format("Failed to save baseline '{}': {}\n", opt.save_baseline, sr.error().message));
+	}
+	if (!opt.compare.empty() && !all_benches.empty() && !opt.json) {
+		if (auto br = bench::load_baseline(opt.compare); br) {
+			auto dtbl = bench::diff_table(all_benches, *br);
+			(void)console::write_output("\nBaseline comparison:\n");
+			(void)console::write_output(dtbl.render({ .border = table_border::rounded, .color = cmode }));
+			(void)console::write_output("\n");
+		}
+		else
+			(void)console::write_output(std::format("Failed to load baseline '{}': {}\n", opt.compare, br.error().message));
+	}
 
 	if (opt.json) {
 		auto j = ser::to_json(summary, { .pretty = true });
@@ -378,7 +420,7 @@ run_summary run(const cli_option& opt) {
 				? console::styled("ALL TESTS PASSED", st_ok, cmode)
 				: console::styled("TESTS FAILED", st_bad, cmode)
 			, summary.passed, summary.failed, summary.skipped, summary.assertions
-			, console::styled(std::format("({:.2f} ms{})", summary.elapsed_ms
+			, console::styled(std::format("({}{})", format_duration_short(summary.elapsed)
 				, opt.shuffle ? std::format(", seed={}", seed) : std::string{}), st_dim, cmode));
 		(void)console::write_output(line);
 	}

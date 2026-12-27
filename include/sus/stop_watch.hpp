@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "logging.hpp"
+#include "time.hpp"
 
 namespace spaceless {
 
@@ -73,7 +74,7 @@ struct stop_watch_logging {
 template<typename LoggingPolicy = stop_watch_no_logging, typename Clock = std::chrono::steady_clock>
 class stop_watch {
 public:
-	using duration = std::chrono::duration<double>;
+	using duration = spaceless::duration;
 	using clock = Clock;
 
 	stop_watch(bool pause_on_start = false) noexcept requires std::is_same_v<LoggingPolicy, stop_watch_no_logging>

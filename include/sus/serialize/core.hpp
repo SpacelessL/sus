@@ -23,6 +23,7 @@
 
 #include "../enum.hpp"
 #include "../io.hpp"
+#include "../reflect.hpp"
 
 namespace spaceless::ser {
 
@@ -98,20 +99,20 @@ struct field_info {
 
 namespace detail {
 
-template<typename T> struct is_optional : std::false_type {};
-template<typename T> struct is_optional<std::optional<T>> : std::true_type {};
+template<typename T>
+struct is_optional : std::bool_constant<reflect::is_specialization_of<T, ^^std::optional>()> {};
 
-template<typename T> struct is_variant : std::false_type {};
-template<typename... Ts> struct is_variant<std::variant<Ts...>> : std::true_type {};
+template<typename T>
+struct is_variant : std::bool_constant<reflect::is_specialization_of<T, ^^std::variant>()> {};
 
-template<typename T> struct is_std_array : std::false_type {};
-template<typename T, size_t N> struct is_std_array<std::array<T, N>> : std::true_type {};
+template<typename T>
+struct is_std_array : std::bool_constant<reflect::is_specialization_of<T, ^^std::array>()> {};
 
-template<typename T> struct is_pair : std::false_type {};
-template<typename A, typename B> struct is_pair<std::pair<A, B>> : std::true_type {};
+template<typename T>
+struct is_pair : std::bool_constant<reflect::is_specialization_of<T, ^^std::pair>()> {};
 
-template<typename T> struct is_tuple : std::false_type {};
-template<typename... Ts> struct is_tuple<std::tuple<Ts...>> : std::true_type {};
+template<typename T>
+struct is_tuple : std::bool_constant<reflect::is_specialization_of<T, ^^std::tuple>()> {};
 
 template<typename T>
 concept StringLike = std::same_as<std::remove_cvref_t<T>, std::string>
@@ -152,16 +153,12 @@ concept BuiltinType = std::is_same_v<std::remove_cvref_t<T>, bool>
 
 template<typename T, typename Ann>
 consteval bool has_type_annotation() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (std::is_class_v<U> || std::is_enum_v<U>)
-		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^Ann).empty();
-	else
-		return false;
+	return reflect::has_annotation<T, Ann>();
 }
 
 template<typename T>
 consteval bool has_serializable_annotation() {
-	return has_type_annotation<T, serializable_t>();
+	return reflect::has_annotation<T, serializable_t>();
 }
 
 template<typename T>
@@ -176,17 +173,7 @@ consteval bool has_custom_codec() {
 
 template<typename T>
 consteval bool has_member_ser_or_deser() {
-	if constexpr (std::is_class_v<T>) {
-		constexpr auto ctx = std::meta::access_context::unchecked();
-		for (auto m : std::meta::members_of(^^T, ctx)) {
-			if (std::meta::has_identifier(m)) {
-				auto name = std::meta::identifier_of(m);
-				if (name == "serialize" || name == "deserialize")
-					return true;
-			}
-		}
-	}
-	return false;
+	return reflect::has_member_named<T>("serialize") || reflect::has_member_named<T>("deserialize");
 }
 
 template<typename Enc, typename T>
@@ -237,35 +224,25 @@ concept HasMemberDeserialize = requires(Dec& dec, T& v) {
 };
 
 consteval bool is_field_skipped(std::meta::info m) {
-	return !std::meta::annotations_of_with_type(m, ^^skip_t).empty();
+	return reflect::has_annotation<skip_t>(m);
 }
 
 consteval bool is_field_omittable(std::meta::info m) {
-	return !std::meta::annotations_of_with_type(m, ^^omittable_t).empty();
+	return reflect::has_annotation<omittable_t>(m);
 }
 
 consteval std::string_view field_name(std::meta::info m) {
-	if (auto a = std::meta::annotations_of_with_type(m, ^^rename); !a.empty())
-		return std::meta::extract<rename>(a[0]).name;
+	if (auto a = reflect::annotation<rename>(m); a)
+		return a->name;
 	return std::meta::identifier_of(m);
 }
 
 template<typename T>
 consteval void collect_reflected_members(std::vector<std::meta::info>& out) {
-	constexpr auto r = std::meta::dealias(^^T);
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	for (auto b : std::meta::bases_of(r, ctx)) {
-		if (std::meta::is_virtual(b))
-			continue;
-	}
-	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-		static_assert(!std::meta::is_virtual(b), "Virtual base classes cannot be serialized");
-		using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
-		collect_reflected_members<BaseT>(out);
-	}
-	for (auto m : std::meta::nonstatic_data_members_of(r, ctx))
-		if (!is_field_skipped(m))
-			out.push_back(m);
+	reflect::for_each_field<T>([&]<std::meta::info M>() {
+		if constexpr (!is_field_skipped(M))
+			out.push_back(M);
+	});
 }
 
 template<typename T>
@@ -349,31 +326,24 @@ consteval bool is_serializable() {
 	else if constexpr (SetLike<U> || SequenceContainer<U>)
 		return is_serializable<std::ranges::range_value_t<U>, RequireDeserializable>();
 	else if constexpr (ReflectedStruct<U>) {
-		constexpr auto r = std::meta::dealias(^^U);
-		constexpr auto ctx = std::meta::access_context::unchecked();
-		bool ok = true;
-		template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-			if constexpr (std::meta::is_virtual(b))
-				ok = false;
-			else {
-				using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
-				if constexpr (!is_serializable<BaseT, RequireDeserializable>())
-					ok = false;
-			}
-		}
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
-			if constexpr (!is_field_skipped(m)) {
-				using RawFT = typename [:std::meta::type_of(m):];
-				if constexpr (std::meta::is_bit_field(m) || (RequireDeserializable && (std::is_reference_v<RawFT> || std::is_const_v<RawFT>)))
-					ok = false;
-				else {
-					using FT = std::remove_cvref_t<RawFT>;
-					if constexpr (!is_serializable<FT, RequireDeserializable>())
+		if constexpr (reflect::has_virtual_base<U>())
+			return false;
+		else {
+			bool ok = true;
+			reflect::for_each_field<U>([&]<std::meta::info M>() {
+				if constexpr (!is_field_skipped(M)) {
+					using RawFT = reflect::member_type_t<M>;
+					if constexpr (std::meta::is_bit_field(M) || (RequireDeserializable && (std::is_reference_v<RawFT> || std::is_const_v<RawFT>)))
 						ok = false;
+					else {
+						using FT = std::remove_cvref_t<RawFT>;
+						if constexpr (!is_serializable<FT, RequireDeserializable>())
+							ok = false;
+					}
 				}
-			}
+			});
+			return ok;
 		}
-		return ok;
 	}
 	else
 		return false;
@@ -389,76 +359,45 @@ template<typename T>
 
 template<typename T>
 [[nodiscard]] consteval std::string_view type_name_of() {
-	using U = std::remove_cvref_t<T>;
-	constexpr auto r = std::meta::dealias(^^U);
-	if constexpr (std::meta::has_identifier(r))
-		return std::meta::identifier_of(r);
-	else
-		return {};
+	return reflect::identifier_or_empty<T>();
 }
 
 namespace detail {
 
-template<typename Base, typename Derived>
-constexpr decltype(auto) cast_to_base(Derived&& obj) noexcept {
-	if constexpr (std::is_const_v<std::remove_reference_t<Derived>>)
-		return static_cast<const Base&>(obj);
-	else if constexpr (std::is_lvalue_reference_v<Derived>)
-		return static_cast<Base&>(obj);
-	else
-		return static_cast<Base&&>(obj);
-}
-
 template<typename T, typename Fn>
 constexpr void for_each_field_impl(T&& obj, size_t& idx, Fn&& fn) {
-	using U = std::remove_cvref_t<T>;
-	constexpr auto r = std::meta::dealias(^^U);
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-		static_assert(!std::meta::is_virtual(b), "Virtual base classes cannot be serialized");
-		using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
-		for_each_field_impl(cast_to_base<BaseT>(std::forward<T>(obj)), idx, fn);
-	}
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
-		if constexpr (!is_field_skipped(m)) {
-			static_assert(!std::meta::is_bit_field(m), "Bit-field members cannot be serialized automatically");
-			using RawFT = typename [:std::meta::type_of(m):];
+	reflect::for_each_member(std::forward<T>(obj), [&]<std::meta::info M>(auto&& member) {
+		if constexpr (!is_field_skipped(M)) {
+			static_assert(!std::meta::is_bit_field(M), "Bit-field members cannot be serialized automatically");
+			using RawFT = reflect::member_type_t<M>;
 			static_assert(!std::is_reference_v<RawFT>, "Reference members cannot be serialized automatically");
 			using FT = std::remove_cvref_t<RawFT>;
 			field_info<FT> cur{
-				.name = field_name(m),
+				.name = field_name(M),
 				.index = idx++,
-				.is_omittable = is_field_omittable(m),
+				.is_omittable = is_field_omittable(M),
 			};
-			fn(cur, std::forward<T>(obj).[:m:]);
+			fn(cur, std::forward<decltype(member)>(member));
 		}
-	}
+	});
 }
 
 template<typename T, typename Fn>
 constexpr void for_each_field_type_impl(size_t& idx, Fn&& fn) {
-	using U = std::remove_cvref_t<T>;
-	constexpr auto r = std::meta::dealias(^^U);
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-		static_assert(!std::meta::is_virtual(b), "Virtual base classes cannot be serialized");
-		using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
-		for_each_field_type_impl<BaseT>(idx, fn);
-	}
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
-		if constexpr (!is_field_skipped(m)) {
-			static_assert(!std::meta::is_bit_field(m), "Bit-field members cannot be serialized automatically");
-			using RawFT = typename [:std::meta::type_of(m):];
+	reflect::for_each_field<T>([&]<std::meta::info M>() {
+		if constexpr (!is_field_skipped(M)) {
+			static_assert(!std::meta::is_bit_field(M), "Bit-field members cannot be serialized automatically");
+			using RawFT = reflect::member_type_t<M>;
 			static_assert(!std::is_reference_v<RawFT>, "Reference members cannot be serialized automatically");
 			using FT = std::remove_cvref_t<RawFT>;
 			field_info<FT> info{
-				.name = field_name(m),
+				.name = field_name(M),
 				.index = idx++,
-				.is_omittable = is_field_omittable(m),
+				.is_omittable = is_field_omittable(M),
 			};
 			fn(info);
 		}
-	}
+	});
 }
 
 }
@@ -513,7 +452,7 @@ template<typename T>
 			if constexpr (detail::is_field_skipped(m) || std::meta::is_bit_field(m))
 				ok = false;
 			else {
-				using RawFT = typename [:std::meta::type_of(m):];
+				using RawFT = reflect::member_type_t<m>;
 				if constexpr (std::is_reference_v<RawFT> || std::is_const_v<RawFT> || std::is_volatile_v<RawFT>)
 					ok = false;
 				else if constexpr (!is_bitwise_serializable<RawFT>())

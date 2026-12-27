@@ -1,6 +1,7 @@
 add_library(sus
 	sus/internal/mpsc_queue.hpp
 	sus/arguments.hpp
+	sus/reflect.hpp
 	sus/misc.hpp
 	sus/benchmark.hpp
 	sus/platform.hpp

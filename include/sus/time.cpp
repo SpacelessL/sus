@@ -25,7 +25,7 @@ std::string format_local_time(std::chrono::system_clock::time_point tp, const ch
 	return {};
 }
 
-std::string format_duration(std::chrono::duration<double> d, int num_units, bool compact) {
+std::string format_duration(duration d, int num_units, bool compact) {
 	using namespace std::chrono;
 	if (!std::isfinite(d.count()) || !(std::abs(d.count()) < 1e30)) return compact ? "--" : "unknown";
 	if (d.count() < 0) return "-" + format_duration(-d, num_units, compact);
@@ -71,9 +71,9 @@ std::string format_duration(std::chrono::duration<double> d, int num_units, bool
 		}
 	};
 
-	process.operator()<duration<int64_t, std::ratio_multiply<years::period, std::giga>>>("gigayear");
-	process.operator()<duration<int16_t, std::ratio_multiply<years::period, std::mega>>>("megayear");
-	process.operator()<duration<int16_t, std::ratio_multiply<years::period, std::kilo>>>("kiloyear");
+	process.operator()<std::chrono::duration<int64_t, std::ratio_multiply<years::period, std::giga>>>("gigayear");
+	process.operator()<std::chrono::duration<int16_t, std::ratio_multiply<years::period, std::mega>>>("megayear");
+	process.operator()<std::chrono::duration<int16_t, std::ratio_multiply<years::period, std::kilo>>>("kiloyear");
 	process.operator()<years>("year");
 	process.operator()<months>("month");
 	process.operator()<weeks>("week");
@@ -83,6 +83,16 @@ std::string format_duration(std::chrono::duration<double> d, int num_units, bool
 	process.operator()<seconds>("second");
 
 	return ret;
+}
+
+std::string format_duration_short(duration d) {
+	double sec = d.count();
+	if (!std::isfinite(sec)) return "--";
+	double abs_s = std::abs(sec);
+	if (abs_s < 1e-6) return std::format("{:.2f} ns", sec * 1e9);
+	if (abs_s < 1e-3) return std::format("{:.2f} us", sec * 1e6);
+	if (abs_s < 1.0) return std::format("{:.2f} ms", sec * 1e3);
+	return std::format("{:.2f} s", sec);
 }
 
 std::string format_bytes(double bytes) {

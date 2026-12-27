@@ -45,8 +45,8 @@ struct progress_snapshot {
 	double value = 0.0;
 	double fraction = 0.0;
 	double speed = 0.0;
-	double elapsed_sec = 0.0;
-	double eta_sec = 0.0;
+	duration elapsed{ 0 };
+	std::optional<duration> eta;
 	progress_state state = progress_state::running;
 	bool indeterminate = false;
 	progress_unit unit = progress_unit::count;
@@ -68,7 +68,7 @@ using progress_renderer = std::function<void(const progress_snapshot& snap, int 
 struct progress_option {
 	progress_unit unit = progress_unit::count;
 	std::string unit_name = {};
-	double log_interval = 3.0;
+	duration log_interval = std::chrono::seconds(3);
 	log_level level = log_level::info;
 	bool indeterminate = false;
 	bool show_children = true;
@@ -83,12 +83,9 @@ void render_progress_snapshot(const progress_snapshot& snap, const progress_them
 
 class progress_bar : public std::enable_shared_from_this<progress_bar> {
 public:
-	static constexpr double kDefaultUpdateInterval = 3.0;
+	static constexpr duration kDefaultUpdateInterval = std::chrono::seconds(3);
 
-	template<typename Duration>
-	progress_bar(const Duration& update_interval) requires(!std::convertible_to<Duration, double>)
-		: progress_bar(std::chrono::duration_cast<std::chrono::duration<double>>(update_interval).count()) {}
-	progress_bar(double update_interval = kDefaultUpdateInterval) : timer_(true), interval_(update_interval) { set_range(1); }
+	progress_bar(duration update_interval = kDefaultUpdateInterval) : timer_(true), interval_(update_interval) { set_range(1); }
 
 	[[nodiscard]] virtual bool cancelled() const { return state_.load(std::memory_order_acquire) == progress_state::cancelled; }
 	[[nodiscard]] virtual progress_state state() const noexcept { return state_.load(std::memory_order_acquire); }
@@ -119,8 +116,8 @@ public:
 	virtual void on_update(double v, const time_rate_limited_counter<>::result& res);
 
 	[[nodiscard]] double speed() const noexcept { return speed_.load(std::memory_order_acquire); }
-	[[nodiscard]] stop_watch<>::duration elapsed() const noexcept;
-	[[nodiscard]] std::optional<std::chrono::duration<double>> eta() const noexcept;
+	[[nodiscard]] duration elapsed() const noexcept;
+	[[nodiscard]] std::optional<duration> eta() const noexcept;
 
 	void set_indeterminate(bool v) noexcept { indeterminate_.store(v, std::memory_order_release); }
 	[[nodiscard]] bool indeterminate() const noexcept { return indeterminate_.load(std::memory_order_acquire); }
@@ -167,15 +164,15 @@ private:
 	mutable std::atomic<double> last_value_ = 0.0, speed_ = 0.0;
 	mutable std::atomic<int64_t> last_sample_ns_ = 0;
 	time_rate_limited_counter<> counter_;
-	const double interval_;
+	const duration interval_;
 };
 
 class logging_progress_bar : public progress_bar {
 public:
-	[[nodiscard]] static progress_ptr create(std::string text = "progress", double interval = kDefaultUpdateInterval, log_level level = log_level::info
+	[[nodiscard]] static progress_ptr create(std::string text = "progress", duration interval = kDefaultUpdateInterval, log_level level = log_level::info
 		, std::source_location loc = std::source_location::current());
 
-	logging_progress_bar(std::string text, double interval, log_level level, std::source_location loc)
+	logging_progress_bar(std::string text, duration interval, log_level level, std::source_location loc)
 		: progress_bar(interval), loc_(std::move(loc)), level_(level) { progress_bar::set_text(std::move(text)); }
 
 	virtual void on_update(double v, const time_rate_limited_counter<>::result& res) override;

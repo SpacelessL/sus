@@ -18,12 +18,13 @@
 #include <vector>
 
 #include "macro.hpp"
+#include "reflect.hpp"
 
 namespace spaceless {
 
 template<typename T>
 [[nodiscard]] consteval std::string_view type_name() noexcept {
-	return std::meta::display_string_of(^^T);
+	return reflect::display_name_of<T>();
 }
 
 struct assert_error : std::runtime_error {
@@ -60,57 +61,24 @@ inline std::string debug_quote_string(std::string_view sv) {
 
 template<typename T>
 void debug_format_struct_members(const T& x, std::string& out, bool& first) {
-	using U = std::remove_cvref_t<T>;
-	constexpr auto r = std::meta::dealias(^^U);
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-		using BaseT = typename [:std::meta::type_of(b):];
-		debug_format_struct_members(static_cast<const BaseT&>(x), out, first);
-	}
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
+	reflect::for_each_member(x, [&]<std::meta::info M>(const auto& v) {
 		if (!first) out += ", ";
 		first = false;
-		out += std::meta::identifier_of(m);
+		out += std::meta::identifier_of(M);
 		out += ": ";
-		out += debug_format_nested(x.[:m:]);
-	}
+		out += debug_format_nested(v);
+	});
 }
 
 template<typename T>
-consteval bool debug_has_members() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (!std::is_class_v<U>) return false;
-	else {
-		constexpr auto r = std::meta::dealias(^^U);
-		constexpr auto ctx = std::meta::access_context::unchecked();
-		if constexpr (!std::meta::nonstatic_data_members_of(r, ctx).empty())
-			return true;
-		bool any = false;
-		template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-			using BaseT = typename [:std::meta::type_of(b):];
-			if constexpr (debug_has_members<BaseT>())
-				any = true;
-		}
-		return any;
-	}
-}
+inline constexpr bool is_debug_optional_v = reflect::is_specialization_of<T, ^^std::optional>();
 
 template<typename T>
-struct is_debug_optional : std::false_type {};
-template<typename T>
-struct is_debug_optional<std::optional<T>> : std::true_type {};
+inline constexpr bool is_debug_variant_v = reflect::is_specialization_of<T, ^^std::variant>();
 
 template<typename T>
-struct is_debug_variant : std::false_type {};
-template<typename... Ts>
-struct is_debug_variant<std::variant<Ts...>> : std::true_type {};
-
-template<typename T>
-struct is_debug_tuple : std::false_type {};
-template<typename A, typename B>
-struct is_debug_tuple<std::pair<A, B>> : std::true_type {};
-template<typename... Ts>
-struct is_debug_tuple<std::tuple<Ts...>> : std::true_type {};
+inline constexpr bool is_debug_tuple_v = reflect::is_specialization_of<T, ^^std::pair>()
+	|| reflect::is_specialization_of<T, ^^std::tuple>();
 
 template<typename T>
 inline constexpr bool is_debug_string_v = std::is_same_v<std::remove_cvref_t<T>, std::string>
@@ -120,9 +88,9 @@ template<typename T>
 consteval bool is_debug_diffable() {
 	using U = std::remove_cvref_t<T>;
 	if constexpr (is_debug_string_v<U>) return false;
-	else if constexpr (is_debug_optional<U>::value || is_debug_variant<U>::value || is_debug_tuple<U>::value) return true;
+	else if constexpr (is_debug_optional_v<U> || is_debug_variant_v<U> || is_debug_tuple_v<U>) return true;
 	else if constexpr (std::ranges::range<U>) return true;
-	else if constexpr (std::is_class_v<U> && std::is_aggregate_v<U> && debug_has_members<U>()) return true;
+	else if constexpr (std::is_class_v<U> && std::is_aggregate_v<U> && reflect::has_fields<U>()) return true;
 	else return false;
 }
 
@@ -137,13 +105,13 @@ std::string debug_format_fallback(const T& x) {
 		else
 			return x ? std::format("{}", static_cast<const void*>(x)) : std::string("nullptr");
 	}
-	else if constexpr (is_debug_optional<U>::value)
+	else if constexpr (is_debug_optional_v<U>)
 		return x ? debug_format_nested(*x) : std::string("nullopt");
-	else if constexpr (is_debug_variant<U>::value) {
+	else if constexpr (is_debug_variant_v<U>) {
 		if (x.valueless_by_exception()) return "<valueless>";
 		return std::visit([](const auto& alt) { return debug_format_nested(alt); }, x);
 	}
-	else if constexpr (is_debug_tuple<U>::value) {
+	else if constexpr (is_debug_tuple_v<U>) {
 		std::string out = "(";
 		bool first = true;
 		std::apply([&](const auto&... elems) {
@@ -180,11 +148,8 @@ std::string debug_format_fallback(const T& x) {
 		out += ']';
 		return out;
 	}
-	else if constexpr (std::is_class_v<U> && std::is_aggregate_v<U> && debug_has_members<U>()) {
-		constexpr auto r = std::meta::dealias(^^U);
-		std::string out;
-		if constexpr (std::meta::has_identifier(r))
-			out += std::meta::identifier_of(r);
+	else if constexpr (std::is_class_v<U> && std::is_aggregate_v<U> && reflect::has_fields<U>()) {
+		std::string out(reflect::identifier_or_empty<U>());
 		out += "{ ";
 		bool first = true;
 		debug_format_struct_members(x, out, first);
@@ -220,21 +185,13 @@ void debug_diff_collect(const T& a, const T& b, std::string_view path, std::vect
 
 template<typename T>
 void debug_diff_struct_members(const T& a, const T& b, std::string_view path, std::vector<std::string>& diffs, size_t max_diffs, size_t depth) {
-	using U = std::remove_cvref_t<T>;
-	constexpr auto r = std::meta::dealias(^^U);
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto base : std::define_static_array(std::meta::bases_of(r, ctx))) {
-		if (diffs.size() >= max_diffs) return;
-		using BaseT = typename [:std::meta::type_of(base):];
-		debug_diff_struct_members(static_cast<const BaseT&>(a), static_cast<const BaseT&>(b), path, diffs, max_diffs, depth);
-	}
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
+	reflect::for_each_member_pair(a, b, [&]<std::meta::info M>(const auto& va, const auto& vb) {
 		if (diffs.size() >= max_diffs) return;
 		std::string sub(path);
 		sub.push_back('.');
-		sub += std::meta::identifier_of(m);
-		debug_diff_collect(a.[:m:], b.[:m:], sub, diffs, max_diffs, depth + 1);
-	}
+		sub += std::meta::identifier_of(M);
+		debug_diff_collect(va, vb, sub, diffs, max_diffs, depth + 1);
+	});
 }
 
 template<typename T>
@@ -256,13 +213,13 @@ void debug_diff_collect(const T& a, const T& b, std::string_view path, std::vect
 
 	if constexpr (is_debug_string_v<U>)
 		emit_leaf();
-	else if constexpr (is_debug_optional<U>::value) {
+	else if constexpr (is_debug_optional_v<U>) {
 		if (a.has_value() != b.has_value())
 			emit_leaf();
 		else if (a.has_value())
 			debug_diff_collect(*a, *b, std::string(path) + ".*", diffs, max_diffs, depth + 1);
 	}
-	else if constexpr (is_debug_variant<U>::value) {
+	else if constexpr (is_debug_variant_v<U>) {
 		if (a.index() != b.index())
 			diffs.push_back(std::format("{}.index(): {} ({}) != {} ({})", path, a.index(), debug_format_nested(a), b.index(), debug_format_nested(b)));
 		else if (!a.valueless_by_exception()) {
@@ -274,7 +231,7 @@ void debug_diff_collect(const T& a, const T& b, std::string_view path, std::vect
 			}(std::make_index_sequence<std::variant_size_v<U>>{});
 		}
 	}
-	else if constexpr (is_debug_tuple<U>::value) {
+	else if constexpr (is_debug_tuple_v<U>) {
 		[&]<size_t... Is>(std::index_sequence<Is...>) {
 			(([&] {
 				if (diffs.size() < max_diffs)
@@ -312,7 +269,7 @@ void debug_diff_collect(const T& a, const T& b, std::string_view path, std::vect
 			diffs.push_back(std::format("{}.size(): {} != {}", path, na, nb));
 		}
 	}
-	else if constexpr (std::is_class_v<U> && std::is_aggregate_v<U> && debug_has_members<U>())
+	else if constexpr (std::is_class_v<U> && std::is_aggregate_v<U> && reflect::has_fields<U>())
 		debug_diff_struct_members(a, b, path, diffs, max_diffs, depth);
 	else
 		emit_leaf();
@@ -509,8 +466,66 @@ struct scoped_expect_throw {
 
 void record_assert_pass() noexcept;
 [[noreturn]] void report_error(std::string_view assertion, std::string_view reason = "", std::stacktrace trace = std::stacktrace::current(), std::source_location loc = std::source_location::current());
-void report_check(std::string_view assertion, std::string_view reason = "", std::stacktrace trace = std::stacktrace::current(), std::source_location loc = std::source_location::current());
 
+}
+
+template<typename Fn>
+void assert_throws(Fn&& fn, std::source_location loc = std::source_location::current()) {
+	bool threw = false;
+	try {
+		detail::scoped_expect_throw et;
+		(void)std::forward<Fn>(fn)();
+	}
+	catch (...) { threw = true; }
+	if (!threw) [[unlikely]]
+		detail::report_error("assert_throws() failed", "expected an exception, but none was thrown", std::stacktrace::current(), loc);
+	else
+		detail::record_assert_pass();
+}
+
+template<typename ExType, typename Fn>
+void assert_throws(Fn&& fn, std::source_location loc = std::source_location::current()) {
+	constexpr std::string_view ex_name = reflect::display_name_of<ExType>();
+	int state = 0;
+	std::string other;
+	try {
+		detail::scoped_expect_throw et;
+		(void)std::forward<Fn>(fn)();
+	}
+	catch (const ExType&) { state = 1; }
+	catch (const std::exception& e) { state = 2; other = e.what(); }
+	catch (...) { state = 3; }
+
+	if (state == 0) [[unlikely]]
+		detail::report_error(std::format("assert_throws<{}>() failed", ex_name)
+			, std::format("expected exception of type {}, but none was thrown", ex_name)
+			, std::stacktrace::current(), loc);
+	else if (state == 2) [[unlikely]]
+		detail::report_error(std::format("assert_throws<{}>() failed", ex_name)
+			, std::format("expected exception of type {}, got std::exception: {}", ex_name, other)
+			, std::stacktrace::current(), loc);
+	else if (state == 3) [[unlikely]]
+		detail::report_error(std::format("assert_throws<{}>() failed", ex_name)
+			, std::format("expected exception of type {}, got unknown exception", ex_name)
+			, std::stacktrace::current(), loc);
+	else
+		detail::record_assert_pass();
+}
+
+template<typename Fn>
+void assert_nothrow(Fn&& fn, std::source_location loc = std::source_location::current()) {
+	int state = 0;
+	std::string other;
+	try { (void)std::forward<Fn>(fn)(); }
+	catch (const std::exception& e) { state = 1; other = e.what(); }
+	catch (...) { state = 2; }
+
+	if (state == 1) [[unlikely]]
+		detail::report_error("assert_nothrow() failed", std::format("unexpected exception: {}", other), std::stacktrace::current(), loc);
+	else if (state == 2) [[unlikely]]
+		detail::report_error("assert_nothrow() failed", "unexpected unknown exception", std::stacktrace::current(), loc);
+	else
+		detail::record_assert_pass();
 }
 
 #define SHOW(x) std::format("{}:\t{}", #x, ::spaceless::detail::format_arg(x))
@@ -529,87 +544,11 @@ do { \
 		::spaceless::detail::record_assert_pass(); \
 } while (false)
 
-#define SUS_DETAIL_CHECK_IMPL(assertion, expr, ...) \
-do { \
-	if (auto sus_detail_res_ = ::spaceless::detail::eval_assert(::spaceless::detail::decomposer{} << expr); !sus_detail_res_.ok) [[unlikely]] \
-		::spaceless::detail::report_check(assertion \
-			, ::spaceless::detail::get_error_reason(sus_detail_res_.expanded \
-				__VA_OPT__(, FIRST_ONLY(__VA_ARGS__) SUS_DETAIL_SHOW_ARGS(FIRST_IGNORED(__VA_ARGS__))))); \
-	else \
-		::spaceless::detail::record_assert_pass(); \
-} while (false)
-
 #ifdef SUS_DISABLE_DEBUG_MESSAGES
 #define ASSERT(expr, ...) SUS_DETAIL_ASSERT_IMPL("ASSERT() failed", expr)
-#define CHECK(expr, ...) SUS_DETAIL_CHECK_IMPL("CHECK() failed", expr)
 #else
 #define ASSERT(expr, ...) SUS_DETAIL_ASSERT_IMPL("ASSERT(" #expr ") failed", expr, __VA_ARGS__)
-#define CHECK(expr, ...) SUS_DETAIL_CHECK_IMPL("CHECK(" #expr ") failed", expr, __VA_ARGS__)
 #endif
-
-#define REQUIRE(expr, ...) ASSERT(expr __VA_OPT__(, __VA_ARGS__))
-
-#define SUS_DETAIL_THROWS_IMPL(report_fn, macro_name, expr) \
-do { \
-	bool sus_detail_threw_ = false; \
-	try { \
-		::spaceless::detail::scoped_expect_throw sus_detail_et_; \
-		(void)(expr); \
-	} \
-	catch (...) { sus_detail_threw_ = true; } \
-	if (!sus_detail_threw_) [[unlikely]] \
-		report_fn(macro_name "(" #expr ") failed", "expected an exception, but none was thrown"); \
-	else \
-		::spaceless::detail::record_assert_pass(); \
-} while (false)
-
-#define SUS_DETAIL_THROWS_AS_IMPL(report_fn, macro_name, expr, ExType) \
-do { \
-	int sus_detail_state_ = 0; \
-	std::string sus_detail_other_; \
-	try { \
-		::spaceless::detail::scoped_expect_throw sus_detail_et_; \
-		(void)(expr); \
-	} \
-	catch (const ExType&) { sus_detail_state_ = 1; } \
-	catch (const std::exception& e) { sus_detail_state_ = 2; sus_detail_other_ = e.what(); } \
-	catch (...) { sus_detail_state_ = 3; } \
-	if (sus_detail_state_ == 0) [[unlikely]] \
-		report_fn(macro_name "(" #expr ", " #ExType ") failed", "expected exception of type " #ExType ", but none was thrown"); \
-	else if (sus_detail_state_ == 2) [[unlikely]] \
-		report_fn(macro_name "(" #expr ", " #ExType ") failed", std::format("expected exception of type " #ExType ", got std::exception: {}", sus_detail_other_)); \
-	else if (sus_detail_state_ == 3) [[unlikely]] \
-		report_fn(macro_name "(" #expr ", " #ExType ") failed", "expected exception of type " #ExType ", got unknown exception"); \
-	else \
-		::spaceless::detail::record_assert_pass(); \
-} while (false)
-
-#define SUS_DETAIL_NOTHROW_IMPL(report_fn, macro_name, expr) \
-do { \
-	int sus_detail_state_ = 0; \
-	std::string sus_detail_other_; \
-	try { (void)(expr); } \
-	catch (const std::exception& e) { sus_detail_state_ = 1; sus_detail_other_ = e.what(); } \
-	catch (...) { sus_detail_state_ = 2; } \
-	if (sus_detail_state_ == 1) [[unlikely]] \
-		report_fn(macro_name "(" #expr ") failed", std::format("unexpected exception: {}", sus_detail_other_)); \
-	else if (sus_detail_state_ == 2) [[unlikely]] \
-		report_fn(macro_name "(" #expr ") failed", "unexpected unknown exception"); \
-	else \
-		::spaceless::detail::record_assert_pass(); \
-} while (false)
-
-#define CHECK_THROWS(expr) SUS_DETAIL_THROWS_IMPL(::spaceless::detail::report_check, "CHECK_THROWS", expr)
-#define ASSERT_THROWS(expr) SUS_DETAIL_THROWS_IMPL(::spaceless::detail::report_error, "ASSERT_THROWS", expr)
-#define REQUIRE_THROWS(expr) ASSERT_THROWS(expr)
-
-#define CHECK_THROWS_AS(expr, ExType) SUS_DETAIL_THROWS_AS_IMPL(::spaceless::detail::report_check, "CHECK_THROWS_AS", expr, ExType)
-#define ASSERT_THROWS_AS(expr, ExType) SUS_DETAIL_THROWS_AS_IMPL(::spaceless::detail::report_error, "ASSERT_THROWS_AS", expr, ExType)
-#define REQUIRE_THROWS_AS(expr, ExType) ASSERT_THROWS_AS(expr, ExType)
-
-#define CHECK_NOTHROW(expr) SUS_DETAIL_NOTHROW_IMPL(::spaceless::detail::report_check, "CHECK_NOTHROW", expr)
-#define ASSERT_NOTHROW(expr) SUS_DETAIL_NOTHROW_IMPL(::spaceless::detail::report_error, "ASSERT_NOTHROW", expr)
-#define REQUIRE_NOTHROW(expr) ASSERT_NOTHROW(expr)
 
 #if defined(NDEBUG) && !defined(SUS_ENABLE_DEBUG_MACROS) && !defined(SUS_DISABLE_DEBUG_MACROS)
 #define SUS_DISABLE_DEBUG_MACROS

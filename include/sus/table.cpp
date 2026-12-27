@@ -187,12 +187,13 @@ console::style color_scale::evaluate(double v, double lo, double hi) const noexc
 }
 
 std::string table::cell::format_plain(int col_precision) const {
+	if (!text.empty()) return text;
 	if (value.has_value()) {
 		if (!std::isfinite(*value)) return "--";
 		if (col_precision >= 0) return std::format("{:.{}f}", *value, col_precision);
 		return std::format("{:g}", *value);
 	}
-	return text;
+	return {};
 }
 
 std::optional<size_t> table::find_column(std::string_view name) const noexcept {

@@ -15,42 +15,19 @@
 
 #include "debug.hpp"
 #include "io.hpp"
+#include "reflect.hpp"
 #include "serialize.hpp"
 
 namespace spaceless {
 
 namespace detail {
 
-consteval std::string_view qualified_reflection_name(std::meta::info r) {
-	if (std::meta::has_identifier(r)) {
-		std::vector<std::string_view> parts;
-		parts.push_back(std::meta::identifier_of(r));
-		auto cur = r;
-		while (std::meta::has_parent(cur)) {
-			cur = std::meta::parent_of(cur);
-			if (cur == ^^::) break;
-			if (std::meta::has_identifier(cur))
-				parts.push_back(std::meta::identifier_of(cur));
-		}
-		std::string full;
-		for (size_t i = parts.size(); i > 0; --i) {
-			if (!full.empty()) full += "::";
-			full += parts[i - 1];
-		}
-		return std::define_static_string(full);
-	}
-	return std::meta::display_string_of(r);
-}
-
 template<typename T>
 consteval std::string_view any_type_name() {
 	using U = std::remove_cvref_t<T>;
-	constexpr auto r = std::meta::dealias(^^U);
-	if constexpr (std::is_class_v<U> || std::is_enum_v<U>) {
-		if constexpr (!std::meta::annotations_of_with_type(r, ^^ser::type_id).empty())
-			return std::meta::extract<ser::type_id>(std::meta::annotations_of_with_type(r, ^^ser::type_id)[0]).name;
-	}
-	return qualified_reflection_name(r);
+	if constexpr (constexpr auto ann = reflect::annotation<U, ser::type_id>(); ann)
+		return ann->name;
+	return reflect::qualified_name_of<U>();
 }
 
 template<typename T>

@@ -250,10 +250,10 @@ std::string format_progress_line(const progress_snapshot& snap, const progress_t
 		meta += format_rate(snap.speed, snap.unit, snap.unit_name);
 	}
 	meta += "  ";
-	meta += format_duration(std::chrono::duration<double>(snap.elapsed_sec), 2, true);
-	if (!snap.indeterminate && std::isfinite(snap.eta_sec) && snap.eta_sec > 0.0) {
+	meta += format_duration(snap.elapsed, 2, true);
+	if (!snap.indeterminate && snap.eta && std::isfinite(snap.eta->count()) && snap.eta->count() > 0.0) {
 		meta += "  ETA ";
-		meta += format_duration(std::chrono::duration<double>(snap.eta_sec), 2, true);
+		meta += format_duration(*snap.eta, 2, true);
 	}
 	console::append_styled(out, meta, theme.meta_style, cmode);
 
@@ -301,10 +301,10 @@ std::string format_progress_summary(const progress_snapshot& snap) {
 		out += format_rate(snap.speed, snap.unit, snap.unit_name);
 	}
 	out += ", elapsed ";
-	out += format_duration(std::chrono::duration<double>(snap.elapsed_sec), 2, true);
-	if (snap.state == progress_state::running && !snap.indeterminate && std::isfinite(snap.eta_sec) && snap.eta_sec > 0.0) {
+	out += format_duration(snap.elapsed, 2, true);
+	if (snap.state == progress_state::running && !snap.indeterminate && snap.eta && std::isfinite(snap.eta->count()) && snap.eta->count() > 0.0) {
 		out += ", remaining ";
-		out += format_duration(std::chrono::duration<double>(snap.eta_sec), 2, true);
+		out += format_duration(*snap.eta, 2, true);
 	}
 	if (!snap.text.empty() && snap.text != label) {
 		out += " - ";
@@ -523,16 +523,17 @@ progress_snapshot progress_bar::snapshot() const {
 	snap.value = v;
 	snap.fraction = compute_fraction(snap.value, snap.min, snap.max);
 	snap.speed = speed();
-	snap.elapsed_sec = std::chrono::duration<double>(el).count();
+	snap.elapsed = el;
 	snap.state = state();
 	snap.indeterminate = indeterminate();
 	snap.unit = unit();
 	if (!snap.indeterminate && std::isfinite(snap.speed) && snap.speed > 0.0) {
 		double rem = snap.max - snap.value;
-		snap.eta_sec = (std::isfinite(rem) && rem > 0.0) ? rem / snap.speed : 0.0;
+		if (std::isfinite(rem) && rem > 0.0)
+			snap.eta = duration{ rem / snap.speed };
+		else
+			snap.eta = duration::zero();
 	}
-	else
-		snap.eta_sec = std::numeric_limits<double>::quiet_NaN();
 
 	std::vector<std::shared_ptr<progress_bar>> live_children;
 	{
@@ -561,7 +562,7 @@ progress_ptr progress_bar::sub(double weight, std::string prefix, bool visible) 
 	return { std::move(child) };
 }
 
-progress_ptr logging_progress_bar::create(std::string text, double interval, log_level level, std::source_location loc) {
+progress_ptr logging_progress_bar::create(std::string text, duration interval, log_level level, std::source_location loc) {
 	return { std::make_shared<logging_progress_bar>(std::move(text), interval, level, std::move(loc)) };
 }
 

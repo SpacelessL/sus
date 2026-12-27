@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "debug.hpp"
+#include "time.hpp"
 
 namespace spaceless {
 
@@ -81,13 +82,9 @@ public:
 	using clock = Clock;
 	using result = rate_limit_result<typename clock::time_point>;
 
-	template<typename Duration>
-	[[nodiscard]] auto update(const Duration& d) noexcept requires(!std::convertible_to<Duration, double>) {
-		return update(std::chrono::duration_cast<std::chrono::duration<double>>(d).count());
-	}
-	[[nodiscard]] std::optional<result> update(std::chrono::duration<double> interval) noexcept {
+	[[nodiscard]] std::optional<result> update(duration interval) noexcept {
 		using rep_t = typename clock::duration::rep;
-		constexpr double max_sec = std::chrono::duration<double>(clock::duration::max()).count() * 0.5;
+		constexpr double max_sec = duration(clock::duration::max()).count() * 0.5;
 		double sec = interval.count();
 		int64_t ticks = 0;
 		if (std::isnan(sec) || sec <= 0.0) ticks = 0;
@@ -100,10 +97,7 @@ public:
 				, .cur = typename clock::time_point(typename clock::duration(res->cur)) };
 		return std::nullopt;
 	}
-	[[nodiscard]] std::optional<result> update(double interval_seconds) noexcept {
-		return update(std::chrono::duration<double>{ interval_seconds });
-	}
-	std::optional<result> force_update() noexcept { return update(0); }
+	std::optional<result> force_update() noexcept { return update(duration::zero()); }
 	[[nodiscard]] int64_t count() const noexcept { return counter_.current(); }
 	void reset() noexcept { counter_.reset(); }
 	[[nodiscard]] static typename clock::time_point current() { return clock::now(); }
@@ -115,22 +109,14 @@ template<typename Clock = std::chrono::steady_clock>
 class exponential_rate_limiter {
 public:
 	using clock = Clock;
-	using duration = std::chrono::duration<double>;
+	using duration = spaceless::duration;
 	using result = rate_limit_result<typename clock::time_point>;
 
-	exponential_rate_limiter(double initial_seconds = 1.0, double factor = 2.0, double max_seconds = 60.0)
-		: initial_(initial_seconds), factor_(factor), max_(max_seconds) {
-		ASSERT(initial_seconds >= 0 && factor >= 1.0 && max_seconds >= initial_seconds
-			, "Invalid exponential_rate_limiter parameters", initial_seconds, factor, max_seconds);
+	exponential_rate_limiter(duration initial = std::chrono::seconds(1), double factor = 2.0, duration max_interval = std::chrono::seconds(60))
+		: initial_(initial), factor_(factor), max_(max_interval) {
+		ASSERT(initial_ >= duration::zero() && factor >= 1.0 && max_ >= initial_
+			, "Invalid exponential_rate_limiter parameters", initial_, factor, max_);
 	}
-
-	template<typename D1, typename D2>
-	exponential_rate_limiter(const D1& initial, double factor, const D2& max_interval)
-		requires(!std::convertible_to<D1, double> && !std::convertible_to<D2, double>)
-		: exponential_rate_limiter(
-			std::chrono::duration_cast<duration>(initial).count(),
-			factor,
-			std::chrono::duration_cast<duration>(max_interval).count()) {}
 
 	[[nodiscard]] std::optional<result> update() noexcept {
 		return counter_.update(current_interval());
@@ -141,13 +127,15 @@ public:
 
 	[[nodiscard]] duration current_interval() const noexcept {
 		int64_t n = counter_.count();
-		if (n == 0 || initial_ == 0.0) return duration{ 0 };
-		return duration{ std::min(max_, initial_ * std::pow(factor_, static_cast<double>(n - 1))) };
+		if (n == 0 || initial_ <= duration::zero()) return duration::zero();
+		return duration{ std::min(max_.count(), initial_.count() * std::pow(factor_, static_cast<double>(n - 1))) };
 	}
 
 private:
 	time_rate_limited_counter<Clock> counter_;
-	double initial_, factor_, max_;
+	duration initial_;
+	double factor_;
+	duration max_;
 };
 
 template<typename Clock = std::chrono::steady_clock>
@@ -159,12 +147,11 @@ public:
 
 	rate_limit_guard& first(int n) noexcept { first_ = n; return *this; }
 	rate_limit_guard& every(int n) { ASSERT(n > 0, "Interval needs to be greater than zero", n); n_ = n; return *this; }
-	rate_limit_guard& interval(std::chrono::duration<double> d) {
-		ASSERT(d >= std::chrono::duration<double>::zero(), "Interval needs to be greater than or equal to zero", d);
+	rate_limit_guard& interval(duration d) {
+		ASSERT(d >= duration::zero(), "Interval needs to be greater than or equal to zero", d);
 		interval_ = d;
 		return *this;
 	}
-	rate_limit_guard& interval(double seconds) { return interval(std::chrono::duration<double>{ seconds }); }
 
 	[[nodiscard]] bool tick() const noexcept {
 		auto n = counter_->update(interval_);
@@ -175,7 +162,7 @@ public:
 private:
 	time_rate_limited_counter<Clock>* counter_;
 	int64_t first_ = -1, n_ = 1;
-	std::chrono::duration<double> interval_{ 0 };
+	duration interval_{ 0 };
 };
 
 }

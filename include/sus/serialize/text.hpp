@@ -44,17 +44,7 @@ consteval bool has_formattable_annotation() {
 
 template<typename T>
 consteval bool is_in_std_namespace() {
-	using U = std::remove_cvref_t<T>;
-	constexpr auto r = std::meta::dealias(^^U);
-	if constexpr (std::meta::has_parent(r)) {
-		auto p = std::meta::parent_of(r);
-		while (p != ^^::) {
-			if (p == ^^std) return true;
-			if (!std::meta::has_parent(p)) break;
-			p = std::meta::parent_of(p);
-		}
-	}
-	return false;
+	return reflect::is_std_type<T>();
 }
 
 template<typename T>

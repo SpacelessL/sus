@@ -80,71 +80,52 @@ using result = std::expected<T, error>;
 
 namespace detail {
 
-template<typename T> struct is_duration : std::false_type {};
-template<typename Rep, typename Period> struct is_duration<std::chrono::duration<Rep, Period>> : std::true_type {};
+template<typename T>
+inline constexpr bool is_duration_v = reflect::is_specialization_of<T, ^^std::chrono::duration>();
 
-template<typename T> struct is_vector : std::false_type {};
-template<typename T, typename A> struct is_vector<std::vector<T, A>> : std::true_type {};
+template<typename T>
+inline constexpr bool is_vector_v = reflect::is_specialization_of<T, ^^std::vector>();
 
 consteval char field_short_name(std::meta::info m) {
-	if (auto a = std::meta::annotations_of_with_type(m, ^^short_name); !a.empty())
-		return std::meta::extract<short_name>(a[0]).value;
+	if (auto a = reflect::annotation<short_name>(m); a) return a->value;
 	return 0;
 }
 
 consteval std::string_view field_desc(std::meta::info m) {
-	if (auto a = std::meta::annotations_of_with_type(m, ^^desc); !a.empty())
-		return std::meta::extract<desc>(a[0]).text;
+	if (auto a = reflect::annotation<desc>(m); a) return a->text;
 	return {};
 }
 
 consteval std::string_view field_env(std::meta::info m) {
-	if (auto a = std::meta::annotations_of_with_type(m, ^^env); !a.empty())
-		return std::meta::extract<env>(a[0]).name;
+	if (auto a = reflect::annotation<env>(m); a) return a->name;
 	return {};
 }
 
 consteval bool field_is_positional(std::meta::info m) {
-	return !std::meta::annotations_of_with_type(m, ^^positional_t).empty();
+	return reflect::has_annotation<positional_t>(m);
 }
 
 consteval bool field_is_required(std::meta::info m) {
-	return !std::meta::annotations_of_with_type(m, ^^required_t).empty();
+	return reflect::has_annotation<required_t>(m);
 }
 
 template<typename T>
 consteval std::string_view type_about() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (std::is_class_v<U>) {
-		constexpr auto r = std::meta::dealias(^^U);
-		if (auto a = std::meta::annotations_of_with_type(r, ^^about); !a.empty())
-			return std::meta::extract<about>(a[0]).text;
-		if (auto a = std::meta::annotations_of_with_type(r, ^^desc); !a.empty())
-			return std::meta::extract<desc>(a[0]).text;
-	}
+	if (auto a = reflect::annotation<T, about>(); a) return a->text;
+	if (auto a = reflect::annotation<T, desc>(); a) return a->text;
 	return {};
 }
 
 template<typename T>
 consteval std::string_view type_version() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (std::is_class_v<U>) {
-		constexpr auto r = std::meta::dealias(^^U);
-		if (auto a = std::meta::annotations_of_with_type(r, ^^version); !a.empty())
-			return std::meta::extract<version>(a[0]).text;
-	}
+	if (auto a = reflect::annotation<T, version>(); a) return a->text;
 	return {};
 }
 
 template<typename T>
 consteval std::string_view subcommand_name() {
-	using U = std::remove_cvref_t<T>;
-	if constexpr (std::is_class_v<U>) {
-		constexpr auto r = std::meta::dealias(^^U);
-		if (auto a = std::meta::annotations_of_with_type(r, ^^ser::rename); !a.empty())
-			return std::meta::extract<ser::rename>(a[0]).name;
-	}
-	return ser::type_name_of<U>();
+	if (auto a = reflect::annotation<T, ser::rename>(); a) return a->name;
+	return ser::type_name_of<T>();
 }
 
 inline std::string to_kebab(std::string_view sv) {
@@ -258,7 +239,7 @@ std::expected<T, std::string> parse_scalar(std::string_view sv) {
 	else if constexpr (std::is_same_v<U, std::filesystem::path>) {
 		return std::filesystem::path(sv);
 	}
-	else if constexpr (is_duration<U>::value) {
+	else if constexpr (is_duration_v<U>) {
 		size_t num_end = 0;
 		if (num_end < sv.size() && (sv[num_end] == '-' || sv[num_end] == '+')) ++num_end;
 		while (num_end < sv.size() && ((sv[num_end] >= '0' && sv[num_end] <= '9') || sv[num_end] == '.'))
@@ -329,7 +310,7 @@ std::string format_scalar(const T& v) {
 		return v;
 	else if constexpr (std::is_same_v<U, std::filesystem::path>)
 		return v.string();
-	else if constexpr (is_duration<U>::value)
+	else if constexpr (is_duration_v<U>)
 		return std::format("{}s", std::chrono::duration_cast<std::chrono::duration<double>>(v).count());
 	else if constexpr (ser::detail::HasCodecToWire<U>) {
 		auto w = ser::codec<U>::to_wire(v);
@@ -347,7 +328,7 @@ std::string scalar_type_hint() {
 	using U = std::remove_cvref_t<T>;
 	if constexpr (ser::detail::is_optional<U>::value)
 		return scalar_type_hint<typename U::value_type>();
-	else if constexpr (is_vector<U>::value)
+	else if constexpr (is_vector_v<U>)
 		return scalar_type_hint<typename U::value_type>() + "...";
 	else if constexpr (std::is_same_v<U, bool>)
 		return "";
@@ -365,7 +346,7 @@ std::string scalar_type_hint() {
 	}
 	else if constexpr (std::is_same_v<U, std::filesystem::path>)
 		return "PATH";
-	else if constexpr (is_duration<U>::value)
+	else if constexpr (is_duration_v<U>)
 		return "DUR";
 	else
 		return "STR";
@@ -384,45 +365,43 @@ consteval bool is_nested_option_struct() {
 	using U = std::remove_cvref_t<T>;
 	return ser::detail::ReflectedStruct<U>
 		&& !std::is_same_v<U, std::filesystem::path>
-		&& !is_duration<U>::value
+		&& !is_duration_v<U>
 		&& !ser::detail::has_custom_codec<U>();
 }
 
 template<typename T>
 void collect_option_names(std::string_view prefix, std::vector<std::string>& out) {
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m) && !field_is_positional(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_field<T>([&]<std::meta::info M>() {
+		if constexpr (!ser::detail::is_field_skipped(M) && !field_is_positional(M)) {
+			using FT = reflect::field_value_t<M>;
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				collect_option_names<FT>(join_flag_name(prefix, ser::detail::field_name(m)), out);
+				collect_option_names<FT>(join_flag_name(prefix, ser::detail::field_name(M)), out);
 			}
 			else {
-				out.push_back(join_flag_name(prefix, ser::detail::field_name(m)));
+				out.push_back(join_flag_name(prefix, ser::detail::field_name(M)));
 			}
 		}
-	}
+	});
 }
 
 template<typename T>
 void format_help_options(const T& defaults, std::string_view prefix, std::string& out) {
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m) && !field_is_positional(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_member(defaults, [&]<std::meta::info M>(const auto& def_val) {
+		if constexpr (!ser::detail::is_field_skipped(M) && !field_is_positional(M)) {
+			using FT = std::remove_cvref_t<decltype(def_val)>;
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				format_help_options(defaults.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), out);
+				format_help_options(def_val, join_flag_name(prefix, ser::detail::field_name(M)), out);
 			}
 			else {
-				constexpr char sh = field_short_name(m);
-				constexpr auto d = field_desc(m);
-				constexpr auto ev = field_env(m);
-				constexpr bool req = field_is_required(m);
-				std::string full = join_flag_name(prefix, ser::detail::field_name(m));
+				constexpr char sh = field_short_name(M);
+				constexpr auto d = field_desc(M);
+				constexpr auto ev = field_env(M);
+				constexpr bool req = field_is_required(M);
+				std::string full = join_flag_name(prefix, ser::detail::field_name(M));
 				std::string left = "  ";
 				if (sh && prefix.empty()) left += std::format("-{}, ", sh);
 				else left += "    ";
@@ -433,8 +412,8 @@ void format_help_options(const T& defaults, std::string_view prefix, std::string
 				out += left;
 				if (!d.empty()) out += d;
 				if (req) out += " [required]";
-				else if constexpr (!ser::detail::is_optional<FT>::value && !is_vector<FT>::value) {
-					auto def_str = format_scalar(defaults.[:m:]);
+				else if constexpr (!ser::detail::is_optional<FT>::value && !is_vector_v<FT>) {
+					auto def_str = format_scalar(def_val);
 					if (!def_str.empty())
 						out += std::format(" [default: {}]", def_str);
 				}
@@ -443,7 +422,7 @@ void format_help_options(const T& defaults, std::string_view prefix, std::string
 				out += '\n';
 			}
 		}
-	}
+	});
 }
 
 template<typename... Ts>
@@ -474,18 +453,17 @@ std::string build_help(std::string_view program) {
 
 	bool has_subcmd = false;
 	std::string pos_lines;
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_field<T>([&]<std::meta::info M>() {
+		if constexpr (!ser::detail::is_field_skipped(M)) {
+			using FT = reflect::field_value_t<M>;
 			if constexpr (ser::detail::is_variant<FT>::value) {
 				has_subcmd = true;
 			}
-			else if constexpr (field_is_positional(m)) {
-				auto name = to_kebab(ser::detail::field_name(m));
-				if constexpr (is_vector<FT>::value)
+			else if constexpr (field_is_positional(M)) {
+				auto name = to_kebab(ser::detail::field_name(M));
+				if constexpr (is_vector_v<FT>)
 					out += std::format(" [{}...]", name);
-				else if constexpr (field_is_required(m))
+				else if constexpr (field_is_required(M))
 					out += std::format(" <{}>", name);
 				else
 					out += std::format(" [{}]", name);
@@ -493,11 +471,11 @@ std::string build_help(std::string_view program) {
 				std::string left = "  <" + name + ">";
 				pad_column(left);
 				pos_lines += left;
-				pos_lines += field_desc(m);
+				pos_lines += field_desc(M);
 				pos_lines += '\n';
 			}
 		}
-	}
+	});
 	if (has_subcmd) out += " <COMMAND> [ARGS...]";
 	out += "\n";
 
@@ -512,13 +490,13 @@ std::string build_help(std::string_view program) {
 	if constexpr (!type_version<T>().empty())
 		out += "      --version               Show version\n";
 
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_field<T>([&]<std::meta::info M>() {
+		if constexpr (!ser::detail::is_field_skipped(M)) {
+			using FT = reflect::field_value_t<M>;
 			if constexpr (ser::detail::is_variant<FT>::value)
 				format_subcommands(static_cast<FT*>(nullptr), out);
 		}
-	}
+	});
 	return out;
 }
 
@@ -531,7 +509,7 @@ result<> assign_field_value(T& field, std::string_view raw, std::string_view dis
 		field.emplace(std::move(*v));
 		return {};
 	}
-	else if constexpr (is_vector<U>::value) {
+	else if constexpr (is_vector_v<U>) {
 		auto v = parse_scalar<typename U::value_type>(raw);
 		if (!v) return std::unexpected(error{ errc::invalid_value, std::format("option '{}': {}", display_name, v.error()) });
 		field.push_back(std::move(*v));
@@ -549,20 +527,19 @@ template<typename Obj>
 bool try_apply_long(Obj& obj, std::string_view prefix, std::string_view key, std::optional<std::string_view> eq_val,
 	std::span<const std::string_view> args, size_t& i, bool negated,
 	std::vector<std::string>& seen_flags, result<>& out_res) {
-	constexpr auto ctx = std::meta::access_context::unchecked();
 	bool matched = false;
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^Obj, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m) && !field_is_positional(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_member(obj, [&]<std::meta::info M>(auto& field) {
+		if constexpr (!ser::detail::is_field_skipped(M) && !field_is_positional(M)) {
+			using FT = std::remove_cvref_t<decltype(field)>;
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
 				if (!matched)
-					matched = try_apply_long(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), key, eq_val, args, i, negated, seen_flags, out_res);
+					matched = try_apply_long(field, join_flag_name(prefix, ser::detail::field_name(M)), key, eq_val, args, i, negated, seen_flags, out_res);
 			}
 			else {
 				if (!matched) {
-					std::string full = join_flag_name(prefix, ser::detail::field_name(m));
+					std::string full = join_flag_name(prefix, ser::detail::field_name(M));
 					if (flag_name_eq(full, key)) {
 						matched = true;
 						if constexpr (is_bool_field<FT>()) {
@@ -570,20 +547,20 @@ bool try_apply_long(Obj& obj, std::string_view prefix, std::string_view key, std
 								if (eq_val)
 									out_res = std::unexpected(error{ errc::invalid_value, std::format("'--no-{}' does not take a value", full) });
 								else
-									obj.[:m:] = false;
+									field = false;
 							}
 							else if (eq_val)
-								out_res = assign_field_value(obj.[:m:], *eq_val, "--" + full);
+								out_res = assign_field_value(field, *eq_val, "--" + full);
 							else
-								obj.[:m:] = true;
+								field = true;
 						}
 						else {
 							if (negated)
 								out_res = std::unexpected(error{ errc::unknown_option, std::format("unknown option '--no-{}'", key) });
 							else if (eq_val)
-								out_res = assign_field_value(obj.[:m:], *eq_val, "--" + full);
+								out_res = assign_field_value(field, *eq_val, "--" + full);
 							else if (i + 1 < args.size())
-								out_res = assign_field_value(obj.[:m:], args[++i], "--" + full);
+								out_res = assign_field_value(field, args[++i], "--" + full);
 							else
 								out_res = std::unexpected(error{ errc::missing_value, std::format("option '--{}' requires a value", full) });
 						}
@@ -592,7 +569,7 @@ bool try_apply_long(Obj& obj, std::string_view prefix, std::string_view key, std
 				}
 			}
 		}
-	}
+	});
 	return matched;
 }
 
@@ -600,28 +577,27 @@ template<typename Obj>
 bool try_apply_short(Obj& obj, char ch, std::optional<std::string_view> attached,
 	std::span<const std::string_view> args, size_t& i,
 	std::vector<std::string>& seen_flags, bool& was_bool, result<>& out_res) {
-	constexpr auto ctx = std::meta::access_context::unchecked();
 	bool matched = false;
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^Obj, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m) && !field_is_positional(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_member(obj, [&]<std::meta::info M>(auto& field) {
+		if constexpr (!ser::detail::is_field_skipped(M) && !field_is_positional(M)) {
+			using FT = std::remove_cvref_t<decltype(field)>;
 			if constexpr (!ser::detail::is_variant<FT>::value && !is_nested_option_struct<FT>()) {
-				if (!matched && field_short_name(m) == ch) {
+				if (!matched && field_short_name(M) == ch) {
 					matched = true;
-					std::string full = to_kebab(ser::detail::field_name(m));
+					std::string full = to_kebab(ser::detail::field_name(M));
 					if constexpr (is_bool_field<FT>()) {
 						was_bool = true;
-						obj.[:m:] = true;
+						field = true;
 					}
 					else {
 						was_bool = false;
 						if (attached && !attached->empty()) {
 							std::string_view val = *attached;
 							if (val.starts_with('=')) val.remove_prefix(1);
-							out_res = assign_field_value(obj.[:m:], val, std::string("-") + ch);
+							out_res = assign_field_value(field, val, std::string("-") + ch);
 						}
 						else if (i + 1 < args.size())
-							out_res = assign_field_value(obj.[:m:], args[++i], std::string("-") + ch);
+							out_res = assign_field_value(field, args[++i], std::string("-") + ch);
 						else
 							out_res = std::unexpected(error{ errc::missing_value, std::format("option '-{}' requires a value", ch) });
 					}
@@ -629,7 +605,7 @@ bool try_apply_short(Obj& obj, char ch, std::optional<std::string_view> attached
 				}
 			}
 		}
-	}
+	});
 	return matched;
 }
 
@@ -665,36 +641,35 @@ result<> parse_subcommand_variant(std::variant<Ts...>& var, std::string_view cmd
 template<typename Obj>
 result<> apply_env_and_required(Obj& obj, std::string_view prefix, const std::vector<std::string>& seen_flags, bool overlay) {
 	if (overlay) return {};
-	constexpr auto ctx = std::meta::access_context::unchecked();
 	result<> res;
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^Obj, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_member(obj, [&]<std::meta::info M>(auto& field) {
+		if constexpr (!ser::detail::is_field_skipped(M)) {
+			using FT = std::remove_cvref_t<decltype(field)>;
 			if constexpr (ser::detail::is_variant<FT>::value) {
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
 				if (res)
-					res = apply_env_and_required(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), seen_flags, overlay);
+					res = apply_env_and_required(field, join_flag_name(prefix, ser::detail::field_name(M)), seen_flags, overlay);
 			}
 			else {
 				if (res) {
-					std::string full = join_flag_name(prefix, ser::detail::field_name(m));
+					std::string full = join_flag_name(prefix, ser::detail::field_name(M));
 					bool seen = std::ranges::find(seen_flags, full) != seen_flags.end();
 					if (!seen) {
-						constexpr auto ev = field_env(m);
+						constexpr auto ev = field_env(M);
 						if (!ev.empty()) {
 							if (auto val = platform::get_env(ev)) {
-								res = assign_field_value(obj.[:m:], *val, full);
+								res = assign_field_value(field, *val, full);
 								seen = res.has_value();
 							}
 						}
 					}
-					if (res && !seen && field_is_required(m))
+					if (res && !seen && field_is_required(M))
 						res = std::unexpected(error{ errc::missing_required, std::format("missing required argument '{}'", full) });
 				}
 			}
 		}
-	}
+	});
 	return res;
 }
 
@@ -706,15 +681,14 @@ result<> parse_into(T& target, std::span<const std::string_view> args, std::stri
 	bool parsed_subcommand = false;
 
 	constexpr bool has_subcommand = [] consteval {
-		constexpr auto ctx = std::meta::access_context::unchecked();
 		bool found = false;
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-			if constexpr (!ser::detail::is_field_skipped(m)) {
-				using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+		reflect::for_each_field<T>([&]<std::meta::info M>() {
+			if constexpr (!ser::detail::is_field_skipped(M)) {
+				using FT = reflect::field_value_t<M>;
 				if constexpr (ser::detail::is_variant<FT>::value)
 					found = true;
 			}
-		}
+		});
 		return found;
 	}();
 
@@ -780,17 +754,16 @@ result<> parse_into(T& target, std::span<const std::string_view> args, std::stri
 
 		if constexpr (has_subcommand) {
 			if (!parsed_subcommand) {
-				constexpr auto ctx = std::meta::access_context::unchecked();
 				result<> sub_res;
-				template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-					if constexpr (!ser::detail::is_field_skipped(m)) {
-						using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+				reflect::for_each_member(target, [&]<std::meta::info M>(auto& field) {
+					if constexpr (!ser::detail::is_field_skipped(M)) {
+						using FT = std::remove_cvref_t<decltype(field)>;
 						if constexpr (ser::detail::is_variant<FT>::value) {
-							sub_res = parse_subcommand_variant(target.[:m:], tok, args.subspan(i + 1), program, overlay);
+							sub_res = parse_subcommand_variant(field, tok, args.subspan(i + 1), program, overlay);
 							parsed_subcommand = true;
 						}
 					}
-				}
+				});
 				if (!sub_res) return sub_res;
 				break;
 			}
@@ -800,26 +773,25 @@ result<> parse_into(T& target, std::span<const std::string_view> args, std::stri
 	}
 
 	size_t pos_idx = 0;
-	constexpr auto ctx = std::meta::access_context::unchecked();
 	result<> pos_res;
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m) && field_is_positional(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
-			std::string full = to_kebab(ser::detail::field_name(m));
-			if constexpr (is_vector<FT>::value) {
+	reflect::for_each_member(target, [&]<std::meta::info M>(auto& field) {
+		if constexpr (!ser::detail::is_field_skipped(M) && field_is_positional(M)) {
+			using FT = std::remove_cvref_t<decltype(field)>;
+			std::string full = to_kebab(ser::detail::field_name(M));
+			if constexpr (is_vector_v<FT>) {
 				while (pos_res && pos_idx < positionals.size()) {
-					pos_res = assign_field_value(target.[:m:], positionals[pos_idx++], full);
+					pos_res = assign_field_value(field, positionals[pos_idx++], full);
 					seen_flags.push_back(full);
 				}
 			}
 			else {
 				if (pos_res && pos_idx < positionals.size()) {
-					pos_res = assign_field_value(target.[:m:], positionals[pos_idx++], full);
+					pos_res = assign_field_value(field, positionals[pos_idx++], full);
 					seen_flags.push_back(full);
 				}
 			}
 		}
-	}
+	});
 	if (!pos_res) return pos_res;
 	if (pos_idx < positionals.size())
 		return std::unexpected(error{ errc::unexpected_positional, std::format("unexpected positional argument '{}'", positionals[pos_idx]) });
@@ -843,10 +815,9 @@ inline void append_positionals(std::vector<std::string>& out, std::vector<std::s
 template<typename Obj>
 void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::string>& out, std::vector<std::string>& positionals, std::vector<std::string>& subcmd_out) {
 	Obj defaults{};
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(^^Obj, ctx))) {
-		if constexpr (!ser::detail::is_field_skipped(m)) {
-			using FT = std::remove_cvref_t<typename [:std::meta::type_of(m):]>;
+	reflect::for_each_member_pair(obj, defaults, [&]<std::meta::info M>(const auto& field, const auto& def_field) {
+		if constexpr (!ser::detail::is_field_skipped(M)) {
+			using FT = std::remove_cvref_t<decltype(field)>;
 			if constexpr (ser::detail::is_variant<FT>::value) {
 				std::visit([&](const auto& sub) {
 					using SubT = std::remove_cvref_t<decltype(sub)>;
@@ -855,51 +826,51 @@ void encode_to_argv(const Obj& obj, std::string_view prefix, std::vector<std::st
 					encode_to_argv(sub, {}, subcmd_out, sub_pos, sub_nested);
 					append_positionals(subcmd_out, sub_pos);
 					for (auto& s : sub_nested) subcmd_out.push_back(std::move(s));
-				}, obj.[:m:]);
+				}, field);
 			}
 			else if constexpr (is_nested_option_struct<FT>()) {
-				encode_to_argv(obj.[:m:], join_flag_name(prefix, ser::detail::field_name(m)), out, positionals, subcmd_out);
+				encode_to_argv(field, join_flag_name(prefix, ser::detail::field_name(M)), out, positionals, subcmd_out);
 			}
-			else if constexpr (field_is_positional(m)) {
-				if constexpr (is_vector<FT>::value) {
-					for (const auto& elem : obj.[:m:])
+			else if constexpr (field_is_positional(M)) {
+				if constexpr (is_vector_v<FT>) {
+					for (const auto& elem : field)
 						positionals.push_back(format_scalar(elem));
 				}
 				else if constexpr (ser::detail::is_optional<FT>::value) {
-					if (obj.[:m:]) positionals.push_back(format_scalar(*obj.[:m:]));
+					if (field) positionals.push_back(format_scalar(*field));
 				}
 				else
-					positionals.push_back(format_scalar(obj.[:m:]));
+					positionals.push_back(format_scalar(field));
 			}
 			else {
-				std::string full = join_flag_name(prefix, ser::detail::field_name(m));
+				std::string full = join_flag_name(prefix, ser::detail::field_name(M));
 				if constexpr (std::is_same_v<FT, bool>) {
-					if (obj.[:m:]) out.push_back("--" + full);
-					else if (defaults.[:m:] || field_is_required(m)) out.push_back("--no-" + full);
+					if (field) out.push_back("--" + full);
+					else if (def_field || field_is_required(M)) out.push_back("--no-" + full);
 				}
 				else if constexpr (ser::detail::is_optional<FT>::value) {
-					if (obj.[:m:]) {
+					if (field) {
 						if constexpr (std::is_same_v<typename FT::value_type, bool>)
-							out.push_back(*obj.[:m:] ? "--" + full : "--no-" + full);
+							out.push_back(*field ? "--" + full : "--no-" + full);
 						else {
 							out.push_back("--" + full);
-							out.push_back(format_scalar(*obj.[:m:]));
+							out.push_back(format_scalar(*field));
 						}
 					}
 				}
-				else if constexpr (is_vector<FT>::value) {
-					for (const auto& elem : obj.[:m:]) {
+				else if constexpr (is_vector_v<FT>) {
+					for (const auto& elem : field) {
 						out.push_back("--" + full);
 						out.push_back(format_scalar(elem));
 					}
 				}
 				else {
 					out.push_back("--" + full);
-					out.push_back(format_scalar(obj.[:m:]));
+					out.push_back(format_scalar(field));
 				}
 			}
 		}
-	}
+	});
 }
 
 }

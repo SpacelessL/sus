@@ -19,6 +19,7 @@
 #include "console.hpp"
 #include "debug.hpp"
 #include "io.hpp"
+#include "reflect.hpp"
 
 namespace spaceless {
 
@@ -109,6 +110,7 @@ public:
 
 		cell() = default;
 		cell(std::string s) : text(std::move(s)) {}
+		cell(std::string s, double v) : text(std::move(s)), value(v) {}
 		cell(std::string_view sv) : text(sv) {}
 		cell(const char* s) : text(s ? s : "") {}
 		cell(std::span<const std::byte> bytes) : text(reinterpret_cast<const char*>(bytes.data()), bytes.size()) {}
@@ -228,27 +230,14 @@ public:
 private:
 	template<typename T>
 	static void collect_struct_headers(std::vector<std::string>& out) {
-		constexpr auto r = std::meta::dealias(^^T);
-		constexpr auto ctx = std::meta::access_context::unchecked();
-		template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-			using BaseT = typename [:std::meta::type_of(b):];
-			collect_struct_headers<BaseT>(out);
-		}
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
-			out.emplace_back(std::meta::identifier_of(m));
-		}
+		reflect::for_each_field<T>([&]<std::meta::info M>() {
+			out.emplace_back(std::meta::identifier_of(M));
+		});
 	}
 
 	template<typename T>
 	static void collect_struct_cells(const T& item, std::vector<cell>& out) {
-		constexpr auto r = std::meta::dealias(^^T);
-		constexpr auto ctx = std::meta::access_context::unchecked();
-		template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-			using BaseT = typename [:std::meta::type_of(b):];
-			collect_struct_cells(static_cast<const BaseT&>(item), out);
-		}
-		template for (constexpr auto m : std::define_static_array(std::meta::nonstatic_data_members_of(r, ctx))) {
-			const auto& v = item.[:m:];
+		reflect::for_each_member(item, [&]<std::meta::info>(const auto& v) {
 			using F = std::remove_cvref_t<decltype(v)>;
 			if constexpr (std::is_same_v<F, bool>)
 				out.emplace_back(v);
@@ -258,7 +247,7 @@ private:
 				out.emplace_back(std::string(v));
 			else
 				out.emplace_back(std::format("{}", detail::format_arg(v)));
-		}
+		});
 	}
 
 	std::vector<std::string> headers_;

@@ -64,17 +64,4 @@ void report_error(std::string_view assertion, std::string_view reason, std::stac
 	throw assert_error(std::format("{}{}{}", assertion, reason.empty() ? "" : " : ", reason), std::move(trace), loc);
 }
 
-void report_check(std::string_view assertion, std::string_view reason, std::stacktrace trace, std::source_location loc) {
-	if (t_assert_hook.on_failure && t_expect_throw_depth == 0) {
-		bool should_break = t_assert_hook.on_failure(t_assert_hook.ctx, false, assertion, reason, trace, loc);
-#if !defined(SUS_DISABLE_DEBUG_BREAK) && __has_include(<debugging>)
-		if (should_break) std::breakpoint_if_debugging();
-#else
-		(void)should_break;
-#endif
-		return;
-	}
-	report_error(assertion, reason, std::move(trace), loc);
-}
-
 }

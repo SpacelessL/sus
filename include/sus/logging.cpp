@@ -86,12 +86,12 @@ public:
 					timer.reset();
 					dirty = true;
 				}
-				if (has_error || flush_requested() || (dirty && flush_counter_.update(5))) {
+				if (has_error || flush_requested() || (dirty && flush_counter_.update(std::chrono::seconds(5)))) {
 					flush();
 					flush_counter_.force_update();
 					dirty = false;
 				}
-				if (console::has_live_slots() && live_counter_.update(0.065))
+				if (console::has_live_slots() && live_counter_.update(std::chrono::milliseconds(65)))
 					console::refresh_live();
 
 				sleep();

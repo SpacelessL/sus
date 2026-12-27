@@ -12,6 +12,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "reflect.hpp"
+
 namespace spaceless {
 
 struct bit_flags_t {};
@@ -47,7 +49,7 @@ template<typename T>
 consteval bool has_bit_flags_annotation() {
 	using U = std::remove_cv_t<T>;
 	if constexpr (std::is_enum_v<U>)
-		return !std::meta::annotations_of_with_type(std::meta::dealias(^^U), ^^bit_flags_t).empty();
+		return reflect::has_annotation<U, bit_flags_t>();
 	else
 		return false;
 }
@@ -56,30 +58,30 @@ template<Enum E>
 consteval size_t enum_visible_count() {
 	using U = std::remove_cv_t<E>;
 	size_t n = 0;
-	for (auto e : std::meta::enumerators_of(std::meta::dealias(^^U)))
-		if (std::meta::annotations_of_with_type(e, ^^enum_ignore_t).empty())
+	for (auto e : std::meta::enumerators_of(reflect::type_of<U>()))
+		if (!reflect::has_annotation<enum_ignore_t>(e))
 			++n;
 	return n;
 }
 
 template<Enum E>
 consteval std::string_view enumerator_name(std::meta::info e) {
-	if (auto anns = std::meta::annotations_of_with_type(e, ^^enum_alias); !anns.empty())
-		return std::meta::extract<enum_alias>(anns[0]).name;
+	if (auto ann = reflect::annotation<enum_alias>(e); ann)
+		return ann->name;
 	return std::meta::identifier_of(e);
 }
 
 template<Enum E>
 struct enum_meta {
 	using U = std::remove_cv_t<E>;
-	static constexpr auto refl = std::meta::dealias(^^U);
+	static constexpr auto refl = reflect::type_of<U>();
 	static constexpr size_t count = enum_visible_count<U>();
 
 	static constexpr std::array<std::pair<U, std::string_view>, count> entries = [] {
 		std::array<std::pair<U, std::string_view>, count> arr{};
 		size_t i = 0;
 		for (auto e : std::meta::enumerators_of(refl)) {
-			if (!std::meta::annotations_of_with_type(e, ^^enum_ignore_t).empty())
+			if (reflect::has_annotation<enum_ignore_t>(e))
 				continue;
 			arr[i++] = { std::meta::extract<U>(e), enumerator_name<U>(e) };
 		}
@@ -110,9 +112,7 @@ struct enum_meta {
 		return arr;
 	}();
 
-	static constexpr std::string_view type_name = std::meta::has_identifier(refl)
-		? std::meta::identifier_of(refl)
-		: std::string_view{};
+	static constexpr std::string_view type_name = reflect::identifier_or_empty(refl);
 };
 
 constexpr bool sv_equal(std::string_view a, std::string_view b, auto&& eq) noexcept {

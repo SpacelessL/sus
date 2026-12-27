@@ -670,6 +670,66 @@ struct [[=ut::tag("console"), =ut::serial]] console_and_progress_tests : ut::sui
 	}
 };
 
+struct [[=ut::tag("table")]] table_tests : ut::suite<table_tests> {
+	void test_cells_borders_and_color_scales() {
+		table tbl({ "Metric", "Delta", "Score" }, {
+			color_rule{ { 0, 1, 2 }, { 1 }, color_scale::diverging(0.0) },
+			color_rule{ { 0, 1, 2 }, { 2 }, color_scale::red_to_green() },
+		});
+		tbl.add_row("fast", table::cell(-10.0, "%", 1), table::cell(95.0));
+		tbl.add_row("same", table::cell(0.0, "%", 1), table::cell(50.0));
+		tbl.add_row("slow", table::cell(20.0, "%", 1), table::cell(10.0));
+		tbl.add_row("summary", table::cell(3.3, "%", 1), table::cell(51.7));
+
+		std::string colored = std::format("{:c}", tbl);
+		std::string plain = std::format("{:p}", tbl);
+		CHECK(colored.find("\033[38;2;80;220;120m") != std::string::npos);
+		CHECK(colored.find("\033[38;2;245;245;245m") != std::string::npos);
+		CHECK(colored.find("\033[38;2;240;85;85m") != std::string::npos);
+		CHECK(console::strip_ansi(colored) == plain);
+		CHECK(plain.find("-10.0%") != std::string::npos);
+		CHECK(plain.find("summary") != std::string::npos);
+
+		std::string md = std::format("{:m}", tbl);
+		CHECK(md.find("| Metric") != std::string::npos);
+		CHECK(md.find("|---") != std::string::npos);
+	}
+
+	void test_csv_roundtrip_and_reflection() {
+		table t({ "name", "val", "note" });
+		t.add_row("a,b", table::cell(12.5), "say \"hi\"");
+		t.add_row("plain", table::cell(-4.0), "ok");
+
+		io::string_writer sw;
+		REQUIRE(t.write_csv(sw).has_value());
+		CHECK(sw.str() == std::format("{:csv}", t));
+		CHECK(sw.str().find("\"a,b\"") != std::string::npos);
+		CHECK(sw.str().find("\"say \"\"hi\"\"\"") != std::string::npos);
+
+		io::span_reader sr(io::as_bytes(sw.str()));
+		auto parsed = table::from_csv(sr).value();
+		REQUIRE(parsed.headers().size() == 3);
+		REQUIRE(parsed.row_count() == 2);
+		CHECK(parsed.at(0, 0).text == "a,b");
+		CHECK(parsed.at(0, 1).value.value() == approx(12.5));
+		CHECK(parsed.at(0, 2).text == "say \"hi\"");
+		CHECK(parsed.at(1, 1).value.value() == approx(-4.0));
+
+		std::vector<Derived> items = {
+			Derived{ { 1, "one" }, 9.5 },
+			Derived{ { 2, "two" }, 4.25 },
+		};
+		auto reflected = table::from_rows(items);
+		REQUIRE(reflected.headers().size() == 3);
+		CHECK(reflected.headers()[0] == "base_id");
+		CHECK(reflected.headers()[1] == "tag");
+		CHECK(reflected.headers()[2] == "score");
+		CHECK(reflected.at(0, 0).value.value() == approx(1.0));
+		CHECK(reflected.at(1, 1).text == "two");
+		CHECK(reflected.at(1, 2).value.value() == approx(4.25));
+	}
+};
+
 struct [[=ut::tag("logging"), =ut::serial]] logging_tests : ut::suite<logging_tests> {
 	void test_multithreaded_and_rate_limit() {
 		auto sl = std::make_unique<ReentrantSyncLogger>();

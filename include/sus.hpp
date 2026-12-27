@@ -3,6 +3,7 @@
 #include "sus/platform.hpp"
 #include "sus/io.hpp"
 #include "sus/console.hpp"
+#include "sus/table.hpp"
 #include "sus/logging.hpp"
 #include "sus/crash.hpp"
 #include "sus/benchmark.hpp"

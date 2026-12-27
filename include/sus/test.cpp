@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "logging.hpp"
+#include "table.hpp"
 
 namespace spaceless::ut {
 
@@ -185,16 +186,32 @@ void print_case_report(const case_result& r, bool verbose, console::mode cmode) 
 				, console::styled("[PASS]", st_pass, cmode)
 				, r.full_name
 				, console::styled(std::format("({:.2f} ms)", r.elapsed_ms), st_dim, cmode));
-			for (const auto& b : r.benchmarks) {
-				std::string bname = b.name.empty() ? r.full_name : (r.full_name + " / " + b.name);
-				line += std::format("  {}  median={}  mean={}  min={}  p99={}  ({}/s{})\n"
-					, console::styled(bname, st_cyan, cmode)
-					, format_ns(b.median_ns)
-					, format_ns(b.mean_ns)
-					, format_ns(b.min_ns)
-					, format_ns(b.p99_ns)
-					, format_si(b.ops_per_sec)
-					, b.bytes_per_sec > 0.0 ? (", " + format_bytes(b.bytes_per_sec) + "/s") : std::string{});
+			if (!r.benchmarks.empty()) {
+				bool has_throughput = false;
+				for (const auto& b : r.benchmarks)
+					if (b.bytes_per_sec > 0.0) has_throughput = true;
+
+				std::vector<std::string> hdrs = { "Benchmark", "Median", "Mean", "Min", "P99", "Ops/s" };
+				if (has_throughput) hdrs.push_back("Throughput");
+				table tbl(std::move(hdrs));
+				for (size_t c = 1; c < tbl.headers().size(); ++c)
+					tbl.set_column_align(c, table_align::right);
+
+				for (const auto& b : r.benchmarks) {
+					std::string bname = b.name.empty() ? r.full_name : (r.full_name + " / " + b.name);
+					std::vector<table::cell> row;
+					row.emplace_back(table::cell(bname).with_style(st_cyan));
+					row.emplace_back(format_ns(b.median_ns));
+					row.emplace_back(format_ns(b.mean_ns));
+					row.emplace_back(format_ns(b.min_ns));
+					row.emplace_back(format_ns(b.p99_ns));
+					row.emplace_back(format_si(b.ops_per_sec) + "/s");
+					if (has_throughput)
+						row.emplace_back(b.bytes_per_sec > 0.0 ? (format_bytes(b.bytes_per_sec) + "/s") : std::string("--"));
+					tbl.add_row(std::move(row));
+				}
+				line += tbl.render({ .border = table_border::rounded, .color = cmode });
+				line.push_back('\n');
 			}
 			(void)console::write_output(line);
 		}

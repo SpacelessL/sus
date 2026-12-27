@@ -8,6 +8,8 @@ add_library(sus
 	sus/io.cpp
 	sus/console.hpp
 	sus/console.cpp
+	sus/table.hpp
+	sus/table.cpp
 	sus/logging.hpp
 	sus/logging.cpp
 	sus/crash.hpp

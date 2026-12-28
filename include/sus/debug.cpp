@@ -46,7 +46,7 @@ void report_error(std::string_view assertion, std::string_view reason, std::stac
 		throw assert_error(std::format("{}{}{}", assertion, reason.empty() ? "" : " : ", reason), std::move(trace), loc);
 
 	if (t_assert_hook.on_failure) {
-		bool should_break = t_assert_hook.on_failure(t_assert_hook.ctx, true, assertion, reason, trace, loc);
+		bool should_break = t_assert_hook.on_failure(t_assert_hook.ctx, assertion, reason, trace, loc);
 #if !defined(SUS_DISABLE_DEBUG_BREAK) && __has_include(<debugging>)
 		if (should_break) std::breakpoint_if_debugging();
 #else

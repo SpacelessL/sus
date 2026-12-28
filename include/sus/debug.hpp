@@ -444,7 +444,7 @@ inline std::string get_error_reason(std::string_view expanded, std::string_view 
 
 struct assert_hook {
 	void(*on_pass)(void* ctx) noexcept = nullptr;
-	bool(*on_failure)(void* ctx, bool fatal, std::string_view assertion, std::string_view reason, const std::stacktrace& trace, const std::source_location& loc) = nullptr;
+	bool(*on_failure)(void* ctx, std::string_view assertion, std::string_view reason, const std::stacktrace& trace, const std::source_location& loc) = nullptr;
 	void* ctx = nullptr;
 };
 

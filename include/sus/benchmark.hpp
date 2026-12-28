@@ -18,8 +18,10 @@
 #include <vector>
 
 #include "console.hpp"
+#include "debug.hpp"
 #include "io.hpp"
 #include "math.hpp"
+#include "reflect.hpp"
 #include "serialize/json.hpp"
 #include "stop_watch.hpp"
 #include "table.hpp"
@@ -444,29 +446,154 @@ result measure(Fn&& fn, option opt = {}, std::string name = {}) {
 	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), false, false);
 }
 
-template<typename Fn>
-result measure_baseline(Fn&& fn, option opt = {}, std::string name = {}) {
-	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), false, true);
-}
-
-template<typename Fn>
-result measure_paused(Fn&& fn, option opt = {}, std::string name = {}) {
-	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), true, false);
-}
-
-template<typename Fn>
-result measure_baseline_paused(Fn&& fn, option opt = {}, std::string name = {}) {
-	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), true, true);
-}
-
 template<typename SetupFn, typename BenchFn>
 result measure_with_setup(SetupFn&& setup, BenchFn&& fn, option opt = {}, std::string name = {}) {
 	return detail::run_measure_with_setup(std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), std::move(opt), std::move(name), false);
 }
 
-template<typename SetupFn, typename BenchFn>
-result measure_baseline_with_setup(SetupFn&& setup, BenchFn&& fn, option opt = {}, std::string name = {}) {
-	return detail::run_measure_with_setup(std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), std::move(opt), std::move(name), true);
+template<typename Fn>
+class bench_case {
+public:
+	bench_case(std::string_view name, Fn fn, option opt = {})
+		: name_(name), fn_(std::move(fn)), opt_(std::move(opt)) {}
+
+	template<typename Self>
+	Self&& warmup(this Self&& self, duration d) noexcept {
+		self.opt_.warmup = d;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& min_time(this Self&& self, duration d) noexcept {
+		self.opt_.min_time = d;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& samples(this Self&& self, size_t n) noexcept {
+		self.opt_.samples = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& min_iters(this Self&& self, size_t n) noexcept {
+		self.opt_.min_iters = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& bytes_per_iter(this Self&& self, size_t n) noexcept {
+		self.opt_.bytes_per_iter = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& items_per_iter(this Self&& self, size_t n) noexcept {
+		self.opt_.items_per_iter = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& unit(this Self&& self, std::string u) {
+		self.opt_.unit = std::move(u);
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& cold_cache(this Self&& self, bool on = true) noexcept {
+		self.opt_.cold_cache = on;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& with(this Self&& self, option opt) {
+		self.opt_ = std::move(opt);
+		return std::forward<Self>(self);
+	}
+
+	template<typename... Ts, typename... Args>
+	result run(Args&&... args) {
+		return execute<Ts...>(false, false, args...);
+	}
+
+	template<typename... Ts, typename... Args>
+	result baseline(Args&&... args) {
+		return execute<Ts...>(false, true, args...);
+	}
+
+	template<typename... Ts, typename... Args>
+	result run_paused(Args&&... args) {
+		return execute<Ts...>(true, false, args...);
+	}
+
+	template<typename... Ts, typename... Args>
+	result baseline_paused(Args&&... args) {
+		return execute<Ts...>(true, true, args...);
+	}
+
+private:
+	template<typename... Ts, typename... Args>
+	std::string format_label(const Args&... args) const {
+		std::string label(name_);
+		if constexpr (sizeof...(Ts) > 0) {
+			label.push_back('<');
+			bool first = true;
+			(([&] {
+				if (!first) label += ", ";
+				first = false;
+				label += reflect::display_name_of<Ts>();
+			}()), ...);
+			label.push_back('>');
+		}
+		if constexpr (sizeof...(Args) > 0) {
+			label.push_back('(');
+			bool first = true;
+			(([&] {
+				if (!first) label += ", ";
+				first = false;
+				label += std::format("{}", spaceless::detail::format_arg(args));
+			}()), ...);
+			label.push_back(')');
+		}
+		return label;
+	}
+
+	template<typename... Ts, typename... Args>
+	result execute(bool start_paused, bool is_baseline, Args&... args) {
+		std::string label = format_label<Ts...>(args...);
+		return detail::run_measure([&]() -> decltype(auto) {
+			if constexpr (sizeof...(Ts) > 0)
+				return fn_.template operator()<Ts...>(args...);
+			else
+				return fn_(args...);
+		}, opt_, std::move(label), start_paused, is_baseline);
+	}
+
+	std::string_view name_;
+	Fn fn_;
+	option opt_;
+};
+
+struct bench_builder {
+	std::string_view name;
+
+	template<typename Fn>
+	[[nodiscard]] auto operator = (Fn&& fn) const {
+		return bench_case<std::decay_t<Fn>>(name, std::forward<Fn>(fn));
+	}
+
+	template<typename Fn>
+	[[nodiscard]] auto operator () (Fn&& fn) const {
+		return bench_case<std::decay_t<Fn>>(name, std::forward<Fn>(fn));
+	}
+};
+
+namespace literals {
+
+[[nodiscard]] constexpr bench_builder operator ""_bench (const char* s, size_t n) noexcept {
+	return bench_builder{ std::string_view(s, n) };
+}
+
 }
 
 [[nodiscard]] inline table results_to_table(std::span<const result> results, std::string_view name_prefix = {}, std::optional<size_t> baseline_index = std::nullopt) {

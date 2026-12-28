@@ -24,7 +24,7 @@ struct active_run_ctx {
 	bool break_on_failure = false;
 	std::vector<std::string> scopes;
 	std::vector<std::string> notes;
-	bool last_failure_fatal = false;
+	bool failure_recorded = false;
 };
 
 thread_local active_run_ctx* t_active_ctx = nullptr;
@@ -60,7 +60,7 @@ void hook_on_pass(void* raw) noexcept {
 	if (ctx && ctx->res) ++ctx->res->assertions;
 }
 
-bool hook_on_failure(void* raw, bool fatal, std::string_view assertion, std::string_view reason
+bool hook_on_failure(void* raw, std::string_view assertion, std::string_view reason
 	, const std::stacktrace& trace, const std::source_location& loc) {
 	auto* ctx = static_cast<active_run_ctx*>(raw);
 	if (ctx && ctx->res) {
@@ -76,7 +76,7 @@ bool hook_on_failure(void* raw, bool fatal, std::string_view assertion, std::str
 		f.notes = ctx->notes;
 		f.stacktrace = format_short_trace(trace);
 		ctx->res->failures.push_back(std::move(f));
-		if (fatal) ctx->last_failure_fatal = true;
+		ctx->failure_recorded = true;
 		return ctx->break_on_failure;
 	}
 	return false;
@@ -139,7 +139,7 @@ case_result execute_one(const detail::test_case_entry& entry, bool break_on_fail
 		res.skip_reason = s.reason;
 	}
 	catch (const assert_error& e) {
-		if (!ctx.last_failure_fatal) {
+		if (!ctx.failure_recorded) {
 			failure_record f;
 			f.assertion = "uncaught assert_error";
 			f.reason = e.what();
@@ -268,26 +268,6 @@ bool push_scope(std::string label) {
 void pop_scope() noexcept {
 	if (t_active_ctx && !t_active_ctx->scopes.empty())
 		t_active_ctx->scopes.pop_back();
-}
-
-bool in_active_case() noexcept {
-	return t_active_ctx != nullptr;
-}
-
-void record_unexpected_exception(std::string_view assertion, std::string_view reason) {
-	if (t_active_ctx && t_active_ctx->res) {
-		failure_record f;
-		f.assertion = std::string(assertion);
-		f.reason = std::string(reason);
-		f.scopes = t_active_ctx->scopes;
-		f.notes = t_active_ctx->notes;
-		t_active_ctx->res->failures.push_back(std::move(f));
-	}
-}
-
-void consume_fatal_failure() noexcept {
-	if (t_active_ctx)
-		t_active_ctx->last_failure_fatal = false;
 }
 
 }

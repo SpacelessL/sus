@@ -924,6 +924,29 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		auto dt = bench::diff_table(rep.results, *loaded);
 		ASSERT(dt.row_count() == 2);
 		ASSERT(dt.render({ .color = console::mode::never }).find("Delta (%)") != std::string::npos);
+
+		std::vector<int> vals(100, 3);
+		auto r_items = bench::measure([&] {
+			int sum = 0;
+			for (int x : vals) sum += x;
+			return sum;
+		}, { .warmup = 2ms, .min_time = 10ms, .samples = 6, .bytes_per_iter = vals.size() * sizeof(int), .items_per_iter = vals.size(), .unit = "elem" }, "batch100");
+		ASSERT(r_items.items_per_iter == 100);
+		ASSERT(r_items.unit == "elem");
+		ASSERT(!r_items.short_sample);
+		auto items_tbl = bench::results_to_table(std::span(&r_items, 1)).render({ .color = console::mode::never });
+		ASSERT(items_tbl.find("Rate") != std::string::npos);
+		ASSERT(items_tbl.find("/elem") != std::string::npos);
+		ASSERT(items_tbl.find("elem/s") != std::string::npos);
+
+		auto r_cold = bench::measure([] {
+			int x = 1;
+			return x + 1;
+		}, { .warmup = 0ms, .samples = 4, .min_iters = 1, .cold_cache = true }, "cold_tiny");
+		ASSERT(r_cold.iterations_per_sample == 1);
+		ASSERT(r_cold.short_sample);
+		auto cold_tbl = bench::results_to_table(std::span(&r_cold, 1)).render({ .color = console::mode::never });
+		ASSERT(cold_tbl.find("[short]") != std::string::npos);
 	}
 };
 

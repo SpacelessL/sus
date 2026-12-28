@@ -520,10 +520,17 @@ struct [[=ut::tag("ser")]] serialize_tests : ut::suite<serialize_tests> {
 	}
 
 	void bench_binary_rich_item() {
+		using namespace spaceless::ut::literals;
+		using namespace std::chrono_literals;
 		auto ri = make_rich();
 		auto encoded = ser::to_binary(ri).value();
-		measure([&] { do_not_optimize(ser::to_binary(ri)); }, { .warmup = std::chrono::milliseconds(10), .min_time = std::chrono::milliseconds(50), .samples = 8, .bytes_per_iter = encoded.size() }, "encode");
-		measure([&] { do_not_optimize(ser::from_binary<RichItem>(encoded)); }, { .warmup = std::chrono::milliseconds(10), .min_time = std::chrono::milliseconds(50), .samples = 8, .bytes_per_iter = encoded.size() }, "decode");
+
+		"encode"_case([&] { return ser::to_binary(ri); })
+			.warmup(10ms).min_time(50ms).samples(8).bytes_per_iter(encoded.size())
+			.baseline();
+		"decode"_case([&] { return ser::from_binary<RichItem>(encoded); })
+			.warmup(10ms).min_time(50ms).samples(8).bytes_per_iter(encoded.size())
+			.bench();
 	}
 };
 
@@ -831,13 +838,14 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 			ASSERT(1 + 1 == 2);
 		}
 
-		auto can_bind = []<typename F>(F&&) consteval {
-			return requires(ut::case_builder cb, F&& f) { cb = std::forward<F>(f); };
-		};
-		static_assert(!can_bind([]() {}));
-		static_assert(can_bind([](int) {}));
-		static_assert(can_bind([]<typename T>() {}));
-		static_assert(can_bind([]<typename T>(int) {}));
+		auto can_zero_test = []<typename C>(C&) consteval { return requires(C& c) { c.test(); }; };
+		auto can_zero_bench = []<typename C>(C&) consteval { return requires(C& c) { c.bench(); }; };
+		auto can_zero_paused = []<typename C>(C&) consteval { return requires(C& c) { c.bench_paused(); }; };
+
+		auto plain = "plain"_case = [] {};
+		static_assert(!can_zero_test(plain));
+		static_assert(can_zero_bench(plain));
+		static_assert(can_zero_paused(plain));
 
 		size_t hits = 0;
 		auto mixed = "codec"_case = [&]<typename T>(int n) {
@@ -845,6 +853,7 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 			ASSERT(static_cast<int>(v) == n);
 			++hits;
 		};
+		static_assert(!can_zero_test(mixed));
 		mixed.test<double>(3);
 		mixed.test<int64_t>(9);
 		ASSERT(hits == 2);
@@ -857,6 +866,7 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 	}
 
 	void test_benchmark_upgrade_and_baseline() {
+		using namespace spaceless::ut::literals;
 		using namespace std::chrono_literals;
 
 		ASSERT(format_duration_short(duration{ 5e-8 }) == "50.00 ns");
@@ -873,6 +883,7 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		bench::do_not_optimize(d);
 		bench::do_not_optimize(s);
 		bench::do_not_optimize(42);
+		bench::do_not_optimize(std::make_unique<int>(99));
 
 		auto r_setup = bench::measure_with_setup(
 			[](size_t iters) {
@@ -891,20 +902,58 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		ASSERT(r_setup.mad >= duration::zero());
 		ASSERT(r_setup.iqr >= duration::zero());
 
-		bench::group grp("arith", { .warmup = 2ms, .min_time = 10ms, .samples = 6, .seed = 123 });
-		grp.baseline("add", [] {
+		auto arith = "arith"_case = []<typename T>(int k) {
+			volatile T x = static_cast<T>(k);
+			return x * static_cast<T>(3) + static_cast<T>(1);
+		};
+		arith.warmup(2ms).min_time(10ms).samples(6);
+		auto r_base = arith.baseline<int>(7);
+		auto r_other = arith.bench<int64_t>(7);
+		ASSERT(r_base.name == "arith<int>(7)");
+		ASSERT(r_other.name == "arith<long>(7)" || r_other.name.starts_with("arith<"));
+
+		auto move_only = ("move_only"_case = [p = std::make_unique<int>(5)](int k) {
+			return std::make_unique<int>(*p + k);
+		}).warmup(1ms).min_time(5ms).samples(4);
+		auto r_mo = move_only.bench(2);
+		ASSERT(r_mo.name == "move_only(2)");
+		ASSERT(r_mo.samples == 4);
+
+		auto r_inline = "inline_zero"_case([] {
+			volatile int x = 4;
+			return x + 1;
+		}).warmup(2ms).min_time(10ms).samples(6).bench();
+		ASSERT(r_inline.name == "inline_zero");
+
+		auto paused_case = "paused_sort"_case = [](size_t n) {
+			std::vector<int> v(n);
+			for (size_t i = 0; i < n; ++i) v[i] = static_cast<int>(n - i);
+			ut::resume_timing();
+			std::sort(v.begin(), v.end());
+			ut::pause_timing();
+			return v.front();
+		};
+		paused_case.test(64uz);
+		auto r_paused = paused_case
+			.warmup(2ms).min_time(10ms).samples(6).items_per_iter(256).unit("elem")
+			.bench_paused(256uz);
+		ASSERT(r_paused.name == "paused_sort(256)");
+		ASSERT(r_paused.median > duration::zero());
+		ASSERT(!r_paused.timer_bias);
+
+		auto r_tiny_paused = "tiny_paused"_case([] {
+			ut::resume_timing();
 			volatile int x = 1;
-			return x + 2;
-		});
-		grp.add("mul", [] {
-			volatile int x = 3;
-			return x * 7;
-		});
-		auto rep = grp.run();
-		ASSERT(rep.results.size() == 2);
-		ASSERT(rep.speedups.size() == 2);
-		ASSERT(rep.speedups[0] == approx(1.0));
-		auto tbl = rep.to_table();
+			int y = x + 1;
+			ut::pause_timing();
+			return y;
+		}).warmup(0ms).min_time(5ms).samples(4).bench_paused();
+		ASSERT(r_tiny_paused.timer_bias);
+		auto bias_tbl = bench::results_to_table(std::span(&r_tiny_paused, 1)).render({ .color = console::mode::never });
+		ASSERT(bias_tbl.find("[timer-bias]") != std::string::npos);
+
+		std::vector<bench::result> pair_res = { r_base, r_other };
+		auto tbl = bench::results_to_table(pair_res, {}, 0);
 		ASSERT(tbl.row_count() == 2);
 		auto rendered = tbl.render({ .color = console::mode::never });
 		ASSERT(rendered.find("Speedup") != std::string::npos);
@@ -915,22 +964,22 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		tmp.handle.reset();
 		SCOPE_EXIT([&] { std::filesystem::remove(tmp.path); });
 
-		ASSERT(bench::save_baseline(tmp.path, rep.results).has_value());
+		ASSERT(bench::save_baseline(tmp.path, pair_res).has_value());
 		auto loaded = bench::load_baseline(tmp.path);
 		ASSERT(loaded.has_value());
 		ASSERT(loaded->size() == 2);
-		ASSERT((*loaded)[0].name == "add");
+		ASSERT((*loaded)[0].name == r_base.name);
 
-		auto dt = bench::diff_table(rep.results, *loaded);
+		auto dt = bench::diff_table(pair_res, *loaded);
 		ASSERT(dt.row_count() == 2);
 		ASSERT(dt.render({ .color = console::mode::never }).find("Delta (%)") != std::string::npos);
 
 		std::vector<int> vals(100, 3);
-		auto r_items = bench::measure([&] {
+		auto r_items = "batch100"_case([&] {
 			int sum = 0;
 			for (int x : vals) sum += x;
 			return sum;
-		}, { .warmup = 2ms, .min_time = 10ms, .samples = 6, .bytes_per_iter = vals.size() * sizeof(int), .items_per_iter = vals.size(), .unit = "elem" }, "batch100");
+		}).warmup(2ms).min_time(10ms).samples(6).bytes_per_iter(vals.size() * sizeof(int)).items_per_iter(vals.size()).unit("elem").bench();
 		ASSERT(r_items.items_per_iter == 100);
 		ASSERT(r_items.unit == "elem");
 		ASSERT(!r_items.short_sample);
@@ -939,10 +988,10 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		ASSERT(items_tbl.find("/elem") != std::string::npos);
 		ASSERT(items_tbl.find("elem/s") != std::string::npos);
 
-		auto r_cold = bench::measure([] {
+		auto r_cold = "cold_tiny"_case([] {
 			int x = 1;
 			return x + 1;
-		}, { .warmup = 0ms, .samples = 4, .min_iters = 1, .cold_cache = true }, "cold_tiny");
+		}).warmup(0ms).samples(4).min_iters(1).cold_cache().bench();
 		ASSERT(r_cold.iterations_per_sample == 1);
 		ASSERT(r_cold.short_sample);
 		auto cold_tbl = bench::results_to_table(std::span(&r_cold, 1)).render({ .color = console::mode::never });

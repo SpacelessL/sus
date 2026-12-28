@@ -82,10 +82,13 @@ bool hook_on_failure(void* raw, bool fatal, std::string_view assertion, std::str
 	return false;
 }
 
-void hook_bench_result(void* raw, const bench::result& res) {
+void hook_bench_result(void* raw, const bench::result& res, bool is_baseline) {
 	auto* ctx = static_cast<active_run_ctx*>(raw);
-	if (ctx && ctx->res)
+	if (ctx && ctx->res) {
+		if (is_baseline)
+			ctx->res->baseline_index = ctx->res->benchmarks.size();
 		ctx->res->benchmarks.push_back(res);
+	}
 }
 
 bool has_tag(const detail::test_case_entry& entry, std::string_view t) {
@@ -184,7 +187,7 @@ void print_case_report(const case_result& r, bool verbose, console::mode cmode) 
 				, r.full_name
 				, console::styled(std::format("({})", format_duration_short(r.elapsed)), st_dim, cmode));
 			if (!r.benchmarks.empty()) {
-				auto tbl = bench::results_to_table(r.benchmarks, r.full_name);
+				auto tbl = bench::results_to_table(r.benchmarks, r.full_name, r.baseline_index);
 				line += tbl.render({ .border = table_border::rounded, .color = cmode });
 				line.push_back('\n');
 			}

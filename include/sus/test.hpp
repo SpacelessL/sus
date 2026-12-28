@@ -7,6 +7,7 @@
 #include <format>
 #include <functional>
 #include <meta>
+#include <optional>
 #include <source_location>
 #include <stacktrace>
 #include <string>
@@ -109,6 +110,7 @@ struct case_result {
 	duration elapsed{ 0 };
 	std::vector<failure_record> failures;
 	std::vector<bench::result> benchmarks;
+	std::optional<size_t> baseline_index;
 };
 
 struct run_summary {
@@ -150,6 +152,14 @@ void consume_fatal_failure() noexcept;
 
 }
 
+inline void resume_timing() noexcept {
+	bench::resume_timing();
+}
+
+inline void pause_timing() noexcept {
+	bench::pause_timing();
+}
+
 [[noreturn]] inline void skip_test(std::string reason = {}) {
 	throw detail::skip_exception{ std::move(reason) };
 }
@@ -186,33 +196,67 @@ private:
 template<typename Fn>
 class param_case {
 public:
-	param_case(std::string_view name, Fn fn) : name_(name), fn_(std::move(fn)) {}
+	param_case(std::string_view name, Fn fn, bench::option opt = {})
+		: name_(name), fn_(std::move(fn)), opt_(std::move(opt)) {}
+
+	template<typename Self>
+	Self&& warmup(this Self&& self, duration d) noexcept {
+		self.opt_.warmup = d;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& min_time(this Self&& self, duration d) noexcept {
+		self.opt_.min_time = d;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& samples(this Self&& self, size_t n) noexcept {
+		self.opt_.samples = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& min_iters(this Self&& self, size_t n) noexcept {
+		self.opt_.min_iters = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& bytes_per_iter(this Self&& self, size_t n) noexcept {
+		self.opt_.bytes_per_iter = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& items_per_iter(this Self&& self, size_t n) noexcept {
+		self.opt_.items_per_iter = n;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& unit(this Self&& self, std::string u) {
+		self.opt_.unit = std::move(u);
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& cold_cache(this Self&& self, bool on = true) noexcept {
+		self.opt_.cold_cache = on;
+		return std::forward<Self>(self);
+	}
+
+	template<typename Self>
+	Self&& with(this Self&& self, bench::option opt) {
+		self.opt_ = std::move(opt);
+		return std::forward<Self>(self);
+	}
 
 	template<typename... Ts, typename... Args>
+	requires (sizeof...(Ts) > 0 || sizeof...(Args) > 0)
 	void test(Args&&... args) {
-		std::string label(name_);
-		if constexpr (sizeof...(Ts) > 0) {
-			label.push_back('<');
-			bool first = true;
-			(([&] {
-				if (!first) label += ", ";
-				first = false;
-				label += reflect::display_name_of<Ts>();
-			}()), ...);
-			label.push_back('>');
-		}
-		if constexpr (sizeof...(Args) > 0) {
-			label.push_back('(');
-			bool first = true;
-			(([&] {
-				if (!first) label += ", ";
-				first = false;
-				label += std::format("{}", spaceless::detail::format_arg(args));
-			}()), ...);
-			label.push_back(')');
-		}
-
-		case_guard guard(std::move(label));
+		case_guard guard(format_label<Ts...>(args...));
 		if (detail::in_active_case()) {
 			try {
 				invoke<Ts...>(std::forward<Args>(args)...);
@@ -235,31 +279,91 @@ public:
 		}
 	}
 
+	void test() = delete("plain 0-arg _case cannot be used with .test(); use RAII case_guard(...) for plain test blocks");
+
+	template<typename... Ts, typename... Args>
+	bench::result bench(Args&&... args) {
+		return run_bench<Ts...>(false, false, args...);
+	}
+
+	template<typename... Ts, typename... Args>
+	bench::result baseline(Args&&... args) {
+		return run_bench<Ts...>(false, true, args...);
+	}
+
+	template<typename... Ts, typename... Args>
+	bench::result bench_paused(Args&&... args) {
+		return run_bench<Ts...>(true, false, args...);
+	}
+
+	template<typename... Ts, typename... Args>
+	bench::result baseline_paused(Args&&... args) {
+		return run_bench<Ts...>(true, true, args...);
+	}
+
 private:
 	template<typename... Ts, typename... Args>
-	void invoke(Args&&... args) {
+	std::string format_label(const Args&... args) const {
+		std::string label(name_);
+		if constexpr (sizeof...(Ts) > 0) {
+			label.push_back('<');
+			bool first = true;
+			(([&] {
+				if (!first) label += ", ";
+				first = false;
+				label += reflect::display_name_of<Ts>();
+			}()), ...);
+			label.push_back('>');
+		}
+		if constexpr (sizeof...(Args) > 0) {
+			label.push_back('(');
+			bool first = true;
+			(([&] {
+				if (!first) label += ", ";
+				first = false;
+				label += std::format("{}", spaceless::detail::format_arg(args));
+			}()), ...);
+			label.push_back(')');
+		}
+		return label;
+	}
+
+	template<typename... Ts, typename... Args>
+	decltype(auto) invoke(Args&&... args) {
 		if constexpr (sizeof...(Ts) > 0)
-			fn_.template operator()<Ts...>(std::forward<Args>(args)...);
+			return fn_.template operator()<Ts...>(std::forward<Args>(args)...);
 		else
-			fn_(std::forward<Args>(args)...);
+			return fn_(std::forward<Args>(args)...);
+	}
+
+	template<typename... Ts, typename... Args>
+	bench::result run_bench(bool start_paused, bool is_baseline, Args&... args) {
+		std::string label = format_label<Ts...>(args...);
+		return bench::detail::run_measure([&]() -> decltype(auto) {
+			if constexpr (sizeof...(Ts) > 0)
+				return fn_.template operator()<Ts...>(args...);
+			else
+				return fn_(args...);
+		}, opt_, std::move(label), start_paused, is_baseline);
 	}
 
 	std::string_view name_;
 	Fn fn_;
+	bench::option opt_;
 };
 
 struct case_builder {
 	std::string_view name;
 
 	template<typename Fn>
-	requires (!std::invocable<std::decay_t<Fn>&>)
 	[[nodiscard]] auto operator = (Fn&& fn) const {
 		return param_case<std::decay_t<Fn>>(name, std::forward<Fn>(fn));
 	}
 
 	template<typename Fn>
-	requires (std::invocable<std::decay_t<Fn>&>)
-	void operator = (Fn&&) const = delete("_case requires a parameterized or templated callable; use RAII case_guard(...) for plain blocks");
+	[[nodiscard]] auto operator () (Fn&& fn) const {
+		return param_case<std::decay_t<Fn>>(name, std::forward<Fn>(fn));
+	}
 };
 
 namespace literals {
@@ -284,15 +388,36 @@ protected:
 
 	template<typename Fn>
 	static bench::result measure(Fn&& fn, bench::option opt = {}, std::string label = {}) {
-		return bench::measure(std::forward<Fn>(fn), opt, std::move(label));
+		return bench::measure(std::forward<Fn>(fn), std::move(opt), std::move(label));
+	}
+
+	template<typename Fn>
+	static bench::result measure_baseline(Fn&& fn, bench::option opt = {}, std::string label = {}) {
+		return bench::measure_baseline(std::forward<Fn>(fn), std::move(opt), std::move(label));
+	}
+
+	template<typename Fn>
+	static bench::result measure_paused(Fn&& fn, bench::option opt = {}, std::string label = {}) {
+		return bench::measure_paused(std::forward<Fn>(fn), std::move(opt), std::move(label));
+	}
+
+	template<typename Fn>
+	static bench::result measure_baseline_paused(Fn&& fn, bench::option opt = {}, std::string label = {}) {
+		return bench::measure_baseline_paused(std::forward<Fn>(fn), std::move(opt), std::move(label));
 	}
 
 	template<typename SetupFn, typename BenchFn>
 	static bench::result measure_with_setup(SetupFn&& setup, BenchFn&& fn, bench::option opt = {}, std::string label = {}) {
-		return bench::measure_with_setup(std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), opt, std::move(label));
+		return bench::measure_with_setup(std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), std::move(opt), std::move(label));
 	}
 
-	[[nodiscard]] static bench::pause_guard pause_timing() noexcept { return bench::pause_timing(); }
+	template<typename SetupFn, typename BenchFn>
+	static bench::result measure_baseline_with_setup(SetupFn&& setup, BenchFn&& fn, bench::option opt = {}, std::string label = {}) {
+		return bench::measure_baseline_with_setup(std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), std::move(opt), std::move(label));
+	}
+
+	static void resume_timing() noexcept { ut::resume_timing(); }
+	static void pause_timing() noexcept { ut::pause_timing(); }
 
 	template<typename T>
 	static void do_not_optimize(T&& v) noexcept { bench::do_not_optimize(std::forward<T>(v)); }

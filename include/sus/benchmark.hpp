@@ -9,7 +9,6 @@
 #include <format>
 #include <functional>
 #include <optional>
-#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -34,26 +33,17 @@ inline void do_not_optimize(T&& value) noexcept {
 	using U = std::remove_cvref_t<T>;
 	constexpr bool reg_ok = (std::is_integral_v<U> || std::is_pointer_v<U> || std::is_enum_v<U>)
 		&& sizeof(U) <= sizeof(void*);
-	if constexpr (std::is_lvalue_reference_v<T>) {
-		if constexpr (std::is_const_v<std::remove_reference_t<T>>) {
-			if constexpr (reg_ok)
-				asm volatile("" : : "rm"(value) : "memory");
-			else
-				asm volatile("" : : "m"(value) : "memory");
-		}
-		else {
-			if constexpr (reg_ok)
-				asm volatile("" : "+rm"(value) : : "memory");
-			else
-				asm volatile("" : "+m"(value) : : "memory");
-		}
+	if constexpr (std::is_const_v<std::remove_reference_t<T>>) {
+		if constexpr (reg_ok)
+			asm volatile("" : : "rm"(value) : "memory");
+		else
+			asm volatile("" : : "m"(value) : "memory");
 	}
 	else {
-		auto copy = value;
 		if constexpr (reg_ok)
-			asm volatile("" : "+rm"(copy) : : "memory");
+			asm volatile("" : "+rm"(value) : : "memory");
 		else
-			asm volatile("" : "+m"(copy) : : "memory");
+			asm volatile("" : "+m"(value) : : "memory");
 	}
 #else
 	volatile auto* p = &value;
@@ -76,7 +66,6 @@ struct option {
 	size_t items_per_iter = 1;
 	std::string unit{};
 	bool cold_cache = false;
-	uint64_t seed = 0;
 };
 
 struct result {
@@ -94,22 +83,25 @@ struct result {
 	double ops_per_sec = 0.0;
 	double bytes_per_sec = 0.0;
 	bool short_sample = false;
+	bool timer_bias = false;
 };
 
 namespace detail {
 
-struct pause_state {
-	int depth = 0;
-	stop_watch<>::clock::time_point start{};
-	duration paused{ 0 };
+struct timer_state {
+	bool active = false;
+	bool running = false;
+	stop_watch<>::clock::time_point seg_start{};
+	duration accumulated{ 0 };
+	size_t transitions = 0;
 };
 
-inline pause_state& thread_pause_state() noexcept {
-	thread_local pause_state st;
+inline timer_state& thread_timer_state() noexcept {
+	thread_local timer_state st;
 	return st;
 }
 
-using result_hook_fn = void(*)(void* ctx, const result& res);
+using result_hook_fn = void(*)(void* ctx, const result& res, bool is_baseline);
 
 struct result_hook {
 	result_hook_fn fn = nullptr;
@@ -127,6 +119,12 @@ struct scoped_result_hook {
 	~scoped_result_hook() { thread_result_hook() = prev; }
 	scoped_result_hook(const scoped_result_hook&) = delete;
 	scoped_result_hook& operator = (const scoped_result_hook&) = delete;
+};
+
+struct batch_sample {
+	double timed_s = 0.0;
+	double wall_s = 0.0;
+	size_t transitions = 0;
 };
 
 inline double sorted_quantile(const std::vector<double>& sorted, double q) noexcept {
@@ -170,8 +168,8 @@ inline void evict_cache() {
 	clobber_memory();
 }
 
-inline result summarize_samples(std::vector<double> raw_batch_sec, size_t iters, size_t items_per_iter
-	, size_t bytes_per_iter, std::string unit, std::string name) {
+inline result summarize_samples(std::vector<double> raw_batch_sec, std::vector<double> transitions
+	, size_t iters, size_t items_per_iter, size_t bytes_per_iter, std::string unit, std::string name) {
 	items_per_iter = std::max<size_t>(1, items_per_iter);
 	result res;
 	res.name = std::move(name);
@@ -193,7 +191,14 @@ inline result summarize_samples(std::vector<double> raw_batch_sec, size_t iters,
 
 	std::sort(raw_batch_sec.begin(), raw_batch_sec.end());
 	double med_batch = sorted_quantile(raw_batch_sec, 0.5);
-	res.short_sample = med_batch < 20.0 * clock_overhead_sec();
+	double clk_ovh = clock_overhead_sec();
+	res.short_sample = med_batch < 20.0 * clk_ovh;
+
+	if (!transitions.empty()) {
+		std::sort(transitions.begin(), transitions.end());
+		double med_trans = sorted_quantile(transitions, 0.5);
+		res.timer_bias = (med_trans > 0.0) && (med_trans * clk_ovh > 0.05 * med_batch);
+	}
 
 	std::sort(per_item_sec.begin(), per_item_sec.end());
 	double med = sorted_quantile(per_item_sec, 0.5);
@@ -229,61 +234,204 @@ size_t calibrate_iters(BatchFn&& run_batch, const option& opt) {
 	if (target_s < 5e-4) target_s = 5e-4;
 
 	while (true) {
-		double s = run_batch(iters);
-		if (s >= target_s * 0.5 || iters >= (size_t(1) << 28)) break;
-		if (s <= 1e-9) iters *= 16;
+		batch_sample s = run_batch(iters);
+		if (s.timed_s >= target_s * 0.5 || s.wall_s >= target_s * 2.0 || iters >= (size_t(1) << 28))
+			break;
+		double eff = std::max(s.timed_s, s.wall_s * 0.25);
+		if (eff <= 1e-9) iters *= 16;
 		else {
-			double scale = std::clamp(target_s / s, 2.0, 16.0);
+			double scale = std::clamp(target_s / eff, 2.0, 16.0);
 			iters = std::max(iters + 1, static_cast<size_t>(static_cast<double>(iters) * scale));
 		}
 	}
 	return iters;
 }
 
-inline void notify_hook(const result& res) {
+inline void notify_hook(const result& res, bool is_baseline) {
 	auto& hook = thread_result_hook();
-	if (hook.fn) hook.fn(hook.ctx, res);
+	if (hook.fn) hook.fn(hook.ctx, res, is_baseline);
+}
+
+template<typename Fn>
+inline void invoke_bench_fn(Fn& fn) {
+	if constexpr (std::is_void_v<std::invoke_result_t<Fn&>>)
+		fn();
+	else
+		do_not_optimize(fn());
+}
+
+template<typename Fn>
+result run_measure(Fn&& fn, option opt, std::string name, bool start_paused, bool is_baseline) {
+	if (opt.samples == 0) opt.samples = 1;
+	if (opt.min_iters == 0) opt.min_iters = 1;
+	if (opt.items_per_iter == 0) opt.items_per_iter = 1;
+
+	auto run_batch = [&](size_t iters) -> batch_sample {
+		if (opt.cold_cache) evict_cache();
+		auto& st = thread_timer_state();
+		st.active = true;
+		st.accumulated = duration::zero();
+		st.transitions = 0;
+
+		auto wall_t0 = stop_watch<>::clock::now();
+		if (start_paused) {
+			st.running = false;
+			for (size_t i = 0; i < iters; ++i) {
+				st.running = false;
+				invoke_bench_fn(fn);
+				if (st.running) {
+					st.accumulated += stop_watch<>::clock::now() - st.seg_start;
+					st.running = false;
+					++st.transitions;
+				}
+			}
+		}
+		else {
+			st.running = true;
+			st.seg_start = wall_t0;
+			for (size_t i = 0; i < iters; ++i)
+				invoke_bench_fn(fn);
+			if (st.running) {
+				st.accumulated += stop_watch<>::clock::now() - st.seg_start;
+				st.running = false;
+			}
+		}
+		st.active = false;
+		auto wall_t1 = stop_watch<>::clock::now();
+		return { st.accumulated.count(), duration(wall_t1 - wall_t0).count(), st.transitions };
+	};
+
+	if (opt.warmup > duration::zero()) {
+		stop_watch<> sw;
+		while (sw.elapsed() < opt.warmup)
+			(void)run_batch(opt.min_iters);
+	}
+
+	size_t iters = calibrate_iters(run_batch, opt);
+
+	std::vector<double> raw_batch_sec;
+	std::vector<double> trans;
+	raw_batch_sec.reserve(opt.samples);
+	trans.reserve(opt.samples);
+	for (size_t s = 0; s < opt.samples; ++s) {
+		auto b = run_batch(iters);
+		raw_batch_sec.push_back(b.timed_s);
+		trans.push_back(static_cast<double>(b.transitions));
+	}
+
+	auto res = summarize_samples(std::move(raw_batch_sec), std::move(trans), iters
+		, opt.items_per_iter, opt.bytes_per_iter, opt.unit, std::move(name));
+	notify_hook(res, is_baseline);
+	return res;
+}
+
+template<typename SetupFn, typename BenchFn>
+result run_measure_with_setup(SetupFn&& setup, BenchFn&& fn, option opt, std::string name, bool is_baseline) {
+	if (opt.samples == 0) opt.samples = 1;
+	if (opt.min_iters == 0) opt.min_iters = 1;
+	if (opt.items_per_iter == 0) opt.items_per_iter = 1;
+
+	auto run_batch = [&](size_t iters) -> batch_sample {
+		auto& st = thread_timer_state();
+		auto wall_t0 = stop_watch<>::clock::now();
+		if constexpr (std::invocable<SetupFn&, size_t>) {
+			auto state = setup(iters);
+			if (opt.cold_cache) evict_cache();
+			st.active = true;
+			st.running = true;
+			st.accumulated = duration::zero();
+			st.transitions = 0;
+			st.seg_start = stop_watch<>::clock::now();
+			for (size_t i = 0; i < iters; ++i) {
+				if constexpr (std::is_void_v<std::invoke_result_t<BenchFn&, decltype(state)&, size_t>>)
+					fn(state, i);
+				else
+					do_not_optimize(fn(state, i));
+			}
+			if (st.running) {
+				st.accumulated += stop_watch<>::clock::now() - st.seg_start;
+				st.running = false;
+			}
+			st.active = false;
+		}
+		else {
+			auto state = setup();
+			if (opt.cold_cache) evict_cache();
+			st.active = true;
+			st.running = true;
+			st.accumulated = duration::zero();
+			st.transitions = 0;
+			st.seg_start = stop_watch<>::clock::now();
+			for (size_t i = 0; i < iters; ++i) {
+				if constexpr (std::is_void_v<std::invoke_result_t<BenchFn&, decltype(state)&>>)
+					fn(state);
+				else
+					do_not_optimize(fn(state));
+			}
+			if (st.running) {
+				st.accumulated += stop_watch<>::clock::now() - st.seg_start;
+				st.running = false;
+			}
+			st.active = false;
+		}
+		auto wall_t1 = stop_watch<>::clock::now();
+		return { st.accumulated.count(), duration(wall_t1 - wall_t0).count(), st.transitions };
+	};
+
+	if (opt.warmup > duration::zero()) {
+		stop_watch<> sw;
+		while (sw.elapsed() < opt.warmup)
+			(void)run_batch(opt.min_iters);
+	}
+
+	size_t iters = calibrate_iters(run_batch, opt);
+
+	std::vector<double> raw_batch_sec;
+	std::vector<double> trans;
+	raw_batch_sec.reserve(opt.samples);
+	trans.reserve(opt.samples);
+	for (size_t s = 0; s < opt.samples; ++s) {
+		auto b = run_batch(iters);
+		raw_batch_sec.push_back(b.timed_s);
+		trans.push_back(static_cast<double>(b.transitions));
+	}
+
+	auto res = summarize_samples(std::move(raw_batch_sec), std::move(trans), iters
+		, opt.items_per_iter, opt.bytes_per_iter, opt.unit, std::move(name));
+	notify_hook(res, is_baseline);
+	return res;
 }
 
 }
 
-class pause_guard {
-public:
-	pause_guard() noexcept {
-		auto& st = detail::thread_pause_state();
-		if (st.depth++ == 0)
-			st.start = stop_watch<>::clock::now();
+inline void resume_timing() noexcept {
+	auto& st = detail::thread_timer_state();
+	if (st.active && !st.running) {
+		st.seg_start = stop_watch<>::clock::now();
+		st.running = true;
 	}
-	~pause_guard() {
-		auto& st = detail::thread_pause_state();
-		if (--st.depth == 0)
-			st.paused += stop_watch<>::clock::now() - st.start;
-	}
-	pause_guard(const pause_guard&) = delete;
-	pause_guard& operator = (const pause_guard&) = delete;
-};
+}
 
-[[nodiscard]] inline pause_guard pause_timing() noexcept { return {}; }
+inline void pause_timing() noexcept {
+	auto& st = detail::thread_timer_state();
+	if (st.active && st.running) {
+		st.accumulated += stop_watch<>::clock::now() - st.seg_start;
+		st.running = false;
+		++st.transitions;
+	}
+}
 
 template<typename Fn>
 void warmup(Fn&& fn, size_t iterations) {
-	for (size_t i = 0; i < iterations; ++i) {
-		if constexpr (std::is_void_v<std::invoke_result_t<Fn&>>)
-			fn();
-		else
-			do_not_optimize(fn());
-	}
+	for (size_t i = 0; i < iterations; ++i)
+		detail::invoke_bench_fn(fn);
 }
 
 template<typename Fn>
 void warmup(Fn&& fn, duration d) {
 	stop_watch<> sw;
-	while (sw.elapsed() < d) {
-		if constexpr (std::is_void_v<std::invoke_result_t<Fn&>>)
-			fn();
-		else
-			do_not_optimize(fn());
-	}
+	while (sw.elapsed() < d)
+		detail::invoke_bench_fn(fn);
 }
 
 template<typename Fn>
@@ -293,99 +441,32 @@ void warmup(Fn&& fn) {
 
 template<typename Fn>
 result measure(Fn&& fn, option opt = {}, std::string name = {}) {
-	if (opt.samples == 0) opt.samples = 1;
-	if (opt.min_iters == 0) opt.min_iters = 1;
-	if (opt.items_per_iter == 0) opt.items_per_iter = 1;
+	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), false, false);
+}
 
-	auto run_batch = [&](size_t iters) -> double {
-		if (opt.cold_cache) detail::evict_cache();
-		auto& pst = detail::thread_pause_state();
-		pst.paused = duration::zero();
-		auto t0 = stop_watch<>::clock::now();
-		for (size_t i = 0; i < iters; ++i) {
-			if constexpr (std::is_void_v<std::invoke_result_t<Fn&>>)
-				fn();
-			else
-				do_not_optimize(fn());
-		}
-		auto t1 = stop_watch<>::clock::now();
-		double total_s = duration(t1 - t0).count();
-		double paused_s = pst.paused.count();
-		return total_s > paused_s ? (total_s - paused_s) : 0.0;
-	};
+template<typename Fn>
+result measure_baseline(Fn&& fn, option opt = {}, std::string name = {}) {
+	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), false, true);
+}
 
-	if (opt.warmup > duration::zero())
-		warmup(fn, opt.warmup);
+template<typename Fn>
+result measure_paused(Fn&& fn, option opt = {}, std::string name = {}) {
+	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), true, false);
+}
 
-	size_t iters = detail::calibrate_iters(run_batch, opt);
-
-	std::vector<double> raw_batch_sec;
-	raw_batch_sec.reserve(opt.samples);
-	for (size_t s = 0; s < opt.samples; ++s)
-		raw_batch_sec.push_back(run_batch(iters));
-
-	auto res = detail::summarize_samples(std::move(raw_batch_sec), iters, opt.items_per_iter, opt.bytes_per_iter, opt.unit, std::move(name));
-	detail::notify_hook(res);
-	return res;
+template<typename Fn>
+result measure_baseline_paused(Fn&& fn, option opt = {}, std::string name = {}) {
+	return detail::run_measure(std::forward<Fn>(fn), std::move(opt), std::move(name), true, true);
 }
 
 template<typename SetupFn, typename BenchFn>
 result measure_with_setup(SetupFn&& setup, BenchFn&& fn, option opt = {}, std::string name = {}) {
-	if (opt.samples == 0) opt.samples = 1;
-	if (opt.min_iters == 0) opt.min_iters = 1;
-	if (opt.items_per_iter == 0) opt.items_per_iter = 1;
+	return detail::run_measure_with_setup(std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), std::move(opt), std::move(name), false);
+}
 
-	auto run_batch = [&](size_t iters) -> double {
-		auto& pst = detail::thread_pause_state();
-		pst.paused = duration::zero();
-		if constexpr (std::invocable<SetupFn&, size_t>) {
-			auto state = setup(iters);
-			if (opt.cold_cache) detail::evict_cache();
-			auto t0 = stop_watch<>::clock::now();
-			for (size_t i = 0; i < iters; ++i) {
-				if constexpr (std::is_void_v<std::invoke_result_t<BenchFn&, decltype(state)&, size_t>>)
-					fn(state, i);
-				else
-					do_not_optimize(fn(state, i));
-			}
-			auto t1 = stop_watch<>::clock::now();
-			double total_s = duration(t1 - t0).count();
-			double paused_s = pst.paused.count();
-			return total_s > paused_s ? (total_s - paused_s) : 0.0;
-		}
-		else {
-			auto state = setup();
-			if (opt.cold_cache) detail::evict_cache();
-			auto t0 = stop_watch<>::clock::now();
-			for (size_t i = 0; i < iters; ++i) {
-				if constexpr (std::is_void_v<std::invoke_result_t<BenchFn&, decltype(state)&>>)
-					fn(state);
-				else
-					do_not_optimize(fn(state));
-			}
-			auto t1 = stop_watch<>::clock::now();
-			double total_s = duration(t1 - t0).count();
-			double paused_s = pst.paused.count();
-			return total_s > paused_s ? (total_s - paused_s) : 0.0;
-		}
-	};
-
-	if (opt.warmup > duration::zero()) {
-		stop_watch<> sw;
-		while (sw.elapsed() < opt.warmup)
-			(void)run_batch(opt.min_iters);
-	}
-
-	size_t iters = detail::calibrate_iters(run_batch, opt);
-
-	std::vector<double> raw_batch_sec;
-	raw_batch_sec.reserve(opt.samples);
-	for (size_t s = 0; s < opt.samples; ++s)
-		raw_batch_sec.push_back(run_batch(iters));
-
-	auto res = detail::summarize_samples(std::move(raw_batch_sec), iters, opt.items_per_iter, opt.bytes_per_iter, opt.unit, std::move(name));
-	detail::notify_hook(res);
-	return res;
+template<typename SetupFn, typename BenchFn>
+result measure_baseline_with_setup(SetupFn&& setup, BenchFn&& fn, option opt = {}, std::string name = {}) {
+	return detail::run_measure_with_setup(std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), std::move(opt), std::move(name), true);
 }
 
 [[nodiscard]] inline table results_to_table(std::span<const result> results, std::string_view name_prefix = {}, std::optional<size_t> baseline_index = std::nullopt) {
@@ -423,9 +504,11 @@ result measure_with_setup(SetupFn&& setup, BenchFn&& fn, option opt = {}, std::s
 		r["Benchmark"] = table::cell(bname).with_style(st_cyan);
 		r["Median"] = table::cell(format_duration_short(b.median) + unit_suffix, b.median.count());
 		r["Mean"] = format_duration_short(b.mean) + unit_suffix;
-		std::string mad_str = std::format("{} ({:.1f}%){}", format_duration_short(b.mad), b.rsd * 100.0
-			, b.short_sample ? " [short]" : "");
-		r["MAD"] = (b.rsd > 0.05 || b.short_sample) ? table::cell(mad_str).with_style(st_warn) : table::cell(mad_str);
+		const char* flag = b.timer_bias ? " [timer-bias]" : (b.short_sample ? " [short]" : "");
+		std::string mad_str = std::format("{} ({:.1f}%){}", format_duration_short(b.mad), b.rsd * 100.0, flag);
+		r["MAD"] = (b.rsd > 0.05 || b.short_sample || b.timer_bias)
+			? table::cell(mad_str).with_style(st_warn)
+			: table::cell(mad_str);
 		r["Min"] = format_duration_short(b.min) + unit_suffix;
 		r[rate_hdr] = b.unit.empty()
 			? (format_si(b.ops_per_sec) + "/s")
@@ -444,178 +527,6 @@ result measure_with_setup(SetupFn&& setup, BenchFn&& fn, option opt = {}, std::s
 		tbl.add_color_scale({ "Median" }, color_scale::green_to_red());
 	return tbl;
 }
-
-struct group_report {
-	std::string title;
-	std::optional<size_t> baseline_index;
-	std::vector<result> results;
-	std::vector<double> speedups;
-
-	[[nodiscard]] table to_table() const {
-		return results_to_table(results, {}, baseline_index);
-	}
-};
-
-class group {
-public:
-	explicit group(std::string title = {}, option opt = {})
-		: title_(std::move(title)), opt_(std::move(opt)) {}
-
-	template<typename Fn>
-	group& add(std::string name, Fn&& fn, size_t bytes_per_iter = 0, size_t items_per_iter = 0) {
-		auto f = std::forward<Fn>(fn);
-		bool cold = opt_.cold_cache;
-		entries_.push_back(entry{
-			.name = std::move(name),
-			.bytes_per_iter = bytes_per_iter > 0 ? bytes_per_iter : opt_.bytes_per_iter,
-			.items_per_iter = items_per_iter > 0 ? items_per_iter : std::max<size_t>(1, opt_.items_per_iter),
-			.run_batch = [fn = std::move(f), cold](size_t iters) mutable -> double {
-				if (cold) detail::evict_cache();
-				auto& pst = detail::thread_pause_state();
-				pst.paused = duration::zero();
-				auto t0 = stop_watch<>::clock::now();
-				for (size_t i = 0; i < iters; ++i) {
-					if constexpr (std::is_void_v<std::invoke_result_t<decltype(fn)&>>)
-						fn();
-					else
-						do_not_optimize(fn());
-				}
-				auto t1 = stop_watch<>::clock::now();
-				double total_s = duration(t1 - t0).count();
-				double paused_s = pst.paused.count();
-				return total_s > paused_s ? (total_s - paused_s) : 0.0;
-			},
-		});
-		return *this;
-	}
-
-	template<typename Fn>
-	group& baseline(std::string name, Fn&& fn, size_t bytes_per_iter = 0, size_t items_per_iter = 0) {
-		baseline_index_ = entries_.size();
-		return add(std::move(name), std::forward<Fn>(fn), bytes_per_iter, items_per_iter);
-	}
-
-	template<typename SetupFn, typename BenchFn>
-	group& add_with_setup(std::string name, SetupFn&& setup, BenchFn&& fn, size_t bytes_per_iter = 0, size_t items_per_iter = 0) {
-		auto s = std::forward<SetupFn>(setup);
-		auto f = std::forward<BenchFn>(fn);
-		bool cold = opt_.cold_cache;
-		entries_.push_back(entry{
-			.name = std::move(name),
-			.bytes_per_iter = bytes_per_iter > 0 ? bytes_per_iter : opt_.bytes_per_iter,
-			.items_per_iter = items_per_iter > 0 ? items_per_iter : std::max<size_t>(1, opt_.items_per_iter),
-			.run_batch = [setup = std::move(s), fn = std::move(f), cold](size_t iters) mutable -> double {
-				auto& pst = detail::thread_pause_state();
-				pst.paused = duration::zero();
-				if constexpr (std::invocable<decltype(setup)&, size_t>) {
-					auto state = setup(iters);
-					if (cold) detail::evict_cache();
-					auto t0 = stop_watch<>::clock::now();
-					for (size_t i = 0; i < iters; ++i) {
-						if constexpr (std::is_void_v<std::invoke_result_t<decltype(fn)&, decltype(state)&, size_t>>)
-							fn(state, i);
-						else
-							do_not_optimize(fn(state, i));
-					}
-					auto t1 = stop_watch<>::clock::now();
-					double total_s = duration(t1 - t0).count();
-					double paused_s = pst.paused.count();
-					return total_s > paused_s ? (total_s - paused_s) : 0.0;
-				}
-				else {
-					auto state = setup();
-					if (cold) detail::evict_cache();
-					auto t0 = stop_watch<>::clock::now();
-					for (size_t i = 0; i < iters; ++i) {
-						if constexpr (std::is_void_v<std::invoke_result_t<decltype(fn)&, decltype(state)&>>)
-							fn(state);
-						else
-							do_not_optimize(fn(state));
-					}
-					auto t1 = stop_watch<>::clock::now();
-					double total_s = duration(t1 - t0).count();
-					double paused_s = pst.paused.count();
-					return total_s > paused_s ? (total_s - paused_s) : 0.0;
-				}
-			},
-		});
-		return *this;
-	}
-
-	template<typename SetupFn, typename BenchFn>
-	group& baseline_with_setup(std::string name, SetupFn&& setup, BenchFn&& fn, size_t bytes_per_iter = 0, size_t items_per_iter = 0) {
-		baseline_index_ = entries_.size();
-		return add_with_setup(std::move(name), std::forward<SetupFn>(setup), std::forward<BenchFn>(fn), bytes_per_iter, items_per_iter);
-	}
-
-	[[nodiscard]] group_report run() {
-		group_report rep;
-		rep.title = title_;
-		if (entries_.empty()) return rep;
-
-		size_t samples = std::max<size_t>(1, opt_.samples);
-		size_t n = entries_.size();
-
-		if (opt_.warmup > duration::zero()) {
-			for (auto& e : entries_) {
-				stop_watch<> sw;
-				while (sw.elapsed() < opt_.warmup)
-					(void)e.run_batch(std::max<size_t>(1, opt_.min_iters));
-			}
-		}
-
-		std::vector<size_t> iters(n, 1);
-		for (size_t i = 0; i < n; ++i)
-			iters[i] = detail::calibrate_iters(entries_[i].run_batch, opt_);
-
-		std::vector<size_t> schedule;
-		schedule.reserve(n * samples);
-		for (size_t s = 0; s < samples; ++s)
-			for (size_t i = 0; i < n; ++i)
-				schedule.push_back(i);
-
-		uint64_t seed = opt_.seed != 0 ? opt_.seed : 0x517CC1B727220A95ull;
-		std::mt19937_64 rng(seed);
-		std::shuffle(schedule.begin(), schedule.end(), rng);
-
-		std::vector<std::vector<double>> buckets(n);
-		for (auto& b : buckets) b.reserve(samples);
-
-		for (size_t idx : schedule)
-			buckets[idx].push_back(entries_[idx].run_batch(iters[idx]));
-
-		rep.baseline_index = baseline_index_.value_or(0);
-		rep.results.reserve(n);
-		for (size_t i = 0; i < n; ++i) {
-			auto r = detail::summarize_samples(std::move(buckets[i]), iters[i], entries_[i].items_per_iter
-				, entries_[i].bytes_per_iter, opt_.unit, entries_[i].name);
-			result hooked = r;
-			if (!title_.empty())
-				hooked.name = title_ + " / " + r.name;
-			detail::notify_hook(hooked);
-			rep.results.push_back(std::move(r));
-		}
-
-		double base_med = rep.results[*rep.baseline_index].median.count();
-		rep.speedups.reserve(n);
-		for (const auto& r : rep.results)
-			rep.speedups.push_back((base_med > 0.0 && r.median.count() > 0.0) ? (base_med / r.median.count()) : 0.0);
-		return rep;
-	}
-
-private:
-	struct entry {
-		std::string name;
-		size_t bytes_per_iter = 0;
-		size_t items_per_iter = 1;
-		std::function<double(size_t)> run_batch;
-	};
-
-	std::string title_;
-	option opt_;
-	std::optional<size_t> baseline_index_;
-	std::vector<entry> entries_;
-};
 
 struct baseline_snapshot {
 	std::vector<result> results;
@@ -673,7 +584,7 @@ struct baseline_snapshot {
 			r["Delta (%)"] = std::string("--");
 		}
 	}
-	if (current.size() > 0)
+	if (!current.empty())
 		tbl.add_color_scale({ "Delta (%)" }, color_scale::diverging(0.0));
 	return tbl;
 }

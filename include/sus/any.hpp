@@ -4,14 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <meta>
-#include <new>
-#include <span>
-#include <string>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "any_of.hpp"
 #include "debug.hpp"
@@ -39,14 +35,9 @@ consteval uint64_t any_type_hash() {
 template<typename T>
 concept AnySerializable = ser::detail::is_serializable<T, true>();
 
-struct any_vtable {
-	std::string_view type_name;
+struct any_vtable : sbo_vtable_base {
 	uint64_t type_hash = 0;
-	void (*destroy)(void* storage) noexcept = nullptr;
-	void (*move)(void* dst, void* src) noexcept = nullptr;
-	void (*copy)(void* dst, const void* src) = nullptr;
 	bool (*equals)(const void* a, const void* b) = nullptr;
-	void* (*ptr)(void* storage) noexcept = nullptr;
 	ser::status (*encode)(const void* obj, ser::any_encoder& enc) = nullptr;
 };
 
@@ -63,89 +54,22 @@ std::optional<any_factory> find_any_factory(uint64_t type_hash, size_t sbo_size)
 std::optional<any_factory> find_any_factory(std::string_view type_name, size_t sbo_size) noexcept;
 
 template<typename T, size_t SboSize>
-inline constexpr bool any_use_sbo_v = sizeof(T) <= SboSize
-	&& alignof(T) <= alignof(std::max_align_t)
-	&& std::is_nothrow_move_constructible_v<T>;
-
-template<typename T, size_t SboSize, typename... Args>
-T* any_construct(void* storage, Args&&... args) {
-	if constexpr (any_use_sbo_v<T, SboSize>)
-		return std::construct_at(reinterpret_cast<T*>(storage), std::forward<Args>(args)...);
-	else {
-		auto* p = new T(std::forward<Args>(args)...);
-		*reinterpret_cast<T**>(storage) = p;
-		return p;
-	}
-}
-
-template<typename T, size_t SboSize>
 const any_vtable* get_any_vtable() noexcept {
-	static constexpr any_vtable vt{
-		.type_name = any_type_name<T>(),
-		.type_hash = any_type_hash<T>(),
-		.destroy = [](void* s) noexcept {
-			if constexpr (any_use_sbo_v<T, SboSize>)
-				std::destroy_at(std::launder(reinterpret_cast<T*>(s)));
-			else {
-				auto** p = reinterpret_cast<T**>(s);
-				delete *p;
-				*p = nullptr;
-			}
-		},
-		.move = [](void* dst, void* src) noexcept {
-			if constexpr (any_use_sbo_v<T, SboSize>) {
-				auto* sp = std::launder(reinterpret_cast<T*>(src));
-				std::construct_at(reinterpret_cast<T*>(dst), std::move(*sp));
-				std::destroy_at(sp);
-			}
-			else {
-				auto** dp = reinterpret_cast<T**>(dst);
-				auto** sp = reinterpret_cast<T**>(src);
-				*dp = *sp;
-				*sp = nullptr;
-			}
-		},
-		.copy = []() -> void (*)(void*, const void*) {
-			if constexpr (std::is_copy_constructible_v<T>) {
-				return [](void* dst, const void* src) {
-					if constexpr (any_use_sbo_v<T, SboSize>) {
-						const auto* sp = std::launder(reinterpret_cast<const T*>(src));
-						std::construct_at(reinterpret_cast<T*>(dst), *sp);
-					}
-					else {
-						const auto* const* sp = reinterpret_cast<const T* const*>(src);
-						*reinterpret_cast<T**>(dst) = new T(**sp);
-					}
-				};
-			}
-			else
-				return nullptr;
-		}(),
-		.equals = []() -> bool (*)(const void*, const void*) {
-			if constexpr (std::equality_comparable<T>) {
-				return [](const void* a, const void* b) {
-					return *static_cast<const T*>(a) == *static_cast<const T*>(b);
-				};
-			}
-			else
-				return nullptr;
-		}(),
-		.ptr = [](void* s) noexcept -> void* {
-			if constexpr (any_use_sbo_v<T, SboSize>)
-				return std::launder(reinterpret_cast<T*>(s));
-			else
-				return *reinterpret_cast<T**>(s);
-		},
-		.encode = []() -> ser::status (*)(const void*, ser::any_encoder&) {
-			if constexpr (AnySerializable<T>) {
-				return [](const void* obj, ser::any_encoder& enc) {
-					return ser::serialize(enc, *static_cast<const T*>(obj));
-				};
-			}
-			else
-				return nullptr;
-		}(),
-	};
+	static constexpr any_vtable vt = [] {
+		any_vtable res{ make_sbo_vtable<T, SboSize>(any_type_name<T>()) };
+		res.type_hash = any_type_hash<T>();
+		if constexpr (std::equality_comparable<T>) {
+			res.equals = [](const void* a, const void* b) {
+				return *static_cast<const T*>(a) == *static_cast<const T*>(b);
+			};
+		}
+		if constexpr (AnySerializable<T>) {
+			res.encode = [](const void* obj, ser::any_encoder& enc) {
+				return ser::serialize(enc, *static_cast<const T*>(obj));
+			};
+		}
+		return res;
+	}();
 	return &vt;
 }
 
@@ -161,7 +85,7 @@ struct any_registrar {
 				.decode = [](void* storage, size_t, ser::any_decoder& dec) -> ser::status {
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
-					any_construct<T, SboSize>(storage, std::move(val));
+					sbo_construct<T, SboSize>(storage, std::move(val));
 					return {};
 				},
 			};
@@ -175,53 +99,16 @@ struct any_registrar {
 }
 
 template<size_t SboSize = 32, bool Copyable = true>
-class basic_any {
+class basic_any : public detail::any_storage<detail::any_vtable, SboSize, Copyable> {
+	using base_t = detail::any_storage<detail::any_vtable, SboSize, Copyable>;
+	friend struct ser::codec<basic_any<SboSize, Copyable>>;
+
 public:
-	static constexpr size_t sbo_size = SboSize;
-	static constexpr bool is_copyable = Copyable;
-
-	basic_any() noexcept = default;
-
-	~basic_any() { reset(); }
-
-	basic_any(const basic_any& rhs) requires Copyable {
-		if (rhs.vtable_) {
-			rhs.vtable_->copy(storage_, rhs.storage_);
-			vtable_ = rhs.vtable_;
-		}
-	}
-
-	basic_any& operator = (const basic_any& rhs) requires Copyable {
-		if (this != &rhs) {
-			basic_any tmp(rhs);
-			*this = std::move(tmp);
-		}
-		return *this;
-	}
-
-	basic_any(basic_any&& rhs) noexcept {
-		if (rhs.vtable_) {
-			rhs.vtable_->move(storage_, rhs.storage_);
-			vtable_ = std::exchange(rhs.vtable_, nullptr);
-		}
-	}
-
-	basic_any& operator = (basic_any&& rhs) noexcept {
-		if (this != &rhs) {
-			reset();
-			if (rhs.vtable_) {
-				rhs.vtable_->move(storage_, rhs.storage_);
-				vtable_ = std::exchange(rhs.vtable_, nullptr);
-			}
-		}
-		return *this;
-	}
+	using base_t::base_t;
 
 	template<typename T, typename U = std::decay_t<T>>
 	requires (!std::same_as<U, basic_any> && (!Copyable || std::is_copy_constructible_v<U>))
-	basic_any(T&& value) {
-		emplace<U>(std::forward<T>(value));
-	}
+	basic_any(T&& value) { emplace<U>(std::forward<T>(value)); }
 
 	template<typename T, typename U = std::decay_t<T>>
 	requires (!std::same_as<U, basic_any> && (!Copyable || std::is_copy_constructible_v<U>))
@@ -236,90 +123,49 @@ public:
 	std::decay_t<T>& emplace(Args&&... args) {
 		using U = std::decay_t<T>;
 		(void)&detail::any_registrar<U, SboSize>::registered;
-		reset();
-		U* p = detail::any_construct<U, SboSize>(storage_, std::forward<Args>(args)...);
-		vtable_ = detail::get_any_vtable<U, SboSize>();
-		return *p;
+		return this->template emplace_impl<U>(detail::get_any_vtable<U, SboSize>(), std::forward<Args>(args)...);
 	}
 
-	void reset() noexcept {
-		if (vtable_) {
-			vtable_->destroy(storage_);
-			vtable_ = nullptr;
-		}
-	}
-
-	[[nodiscard]] bool has_value() const noexcept { return vtable_ != nullptr; }
-	[[nodiscard]] explicit operator bool () const noexcept { return has_value(); }
-
-	[[nodiscard]] std::string_view type_name() const noexcept {
-		return vtable_ ? vtable_->type_name : std::string_view{};
-	}
-
-	[[nodiscard]] uint64_t type_hash() const noexcept {
-		return vtable_ ? vtable_->type_hash : 0;
-	}
+	[[nodiscard]] uint64_t type_hash() const noexcept { return this->vtable_ ? this->vtable_->type_hash : 0; }
 
 	template<typename T>
 	[[nodiscard]] bool is() const noexcept {
-		using U = std::decay_t<T>;
-		(void)&detail::any_registrar<U, SboSize>::registered;
-		return vtable_ == detail::get_any_vtable<U, SboSize>();
+		return this->vtable_ && this->vtable_->type_hash == detail::any_type_hash<std::decay_t<T>>();
 	}
 
 	template<typename T>
-	[[nodiscard]] T* try_as() noexcept {
-		return is<T>() ? static_cast<T*>(vtable_->ptr(storage_)) : nullptr;
-	}
+	[[nodiscard]] T* try_as() noexcept { return is<T>() ? static_cast<T*>(this->raw_ptr()) : nullptr; }
 
 	template<typename T>
-	[[nodiscard]] const T* try_as() const noexcept {
-		return is<T>() ? static_cast<const T*>(vtable_->ptr(const_cast<std::byte*>(storage_))) : nullptr;
-	}
+	[[nodiscard]] const T* try_as() const noexcept { return is<T>() ? static_cast<const T*>(this->raw_ptr()) : nullptr; }
 
 	template<typename T>
 	[[nodiscard]] T& as() {
 		auto* p = try_as<T>();
-		ASSERT(p != nullptr, "spaceless::any type mismatch", type_name(), detail::any_type_name<T>());
+		ASSERT(p != nullptr, "spaceless::any type mismatch", this->type_name(), detail::any_type_name<T>());
 		return *p;
 	}
 
 	template<typename T>
 	[[nodiscard]] const T& as() const {
 		auto* p = try_as<T>();
-		ASSERT(p != nullptr, "spaceless::any type mismatch", type_name(), detail::any_type_name<T>());
+		ASSERT(p != nullptr, "spaceless::any type mismatch", this->type_name(), detail::any_type_name<T>());
 		return *p;
 	}
 
 	template<typename T>
 	[[nodiscard]] T take() {
 		T out = std::move(as<T>());
-		reset();
+		this->reset();
 		return out;
 	}
 
 	[[nodiscard]] bool operator == (const basic_any& rhs) const {
-		if (vtable_ != rhs.vtable_) return false;
-		if (!vtable_) return true;
-		if (!vtable_->equals) return false;
-		return vtable_->equals(
-			vtable_->ptr(const_cast<std::byte*>(storage_)),
-			rhs.vtable_->ptr(const_cast<std::byte*>(rhs.storage_)));
+		if (this->vtable_ != rhs.vtable_) return false;
+		if (!this->vtable_) return true;
+		if (!this->vtable_->equals) return false;
+		return this->vtable_->equals(this->raw_ptr(), rhs.raw_ptr());
 	}
-
-	[[nodiscard]] const detail::any_vtable* vtable() const noexcept { return vtable_; }
-	[[nodiscard]] const void* raw_ptr() const noexcept {
-		return vtable_ ? vtable_->ptr(const_cast<std::byte*>(storage_)) : nullptr;
-	}
-
-private:
-	friend struct ser::codec<basic_any<SboSize, Copyable>>;
-
-	[[nodiscard]] void* raw_storage() noexcept { return storage_; }
-	void adopt(const detail::any_vtable* vt) noexcept { vtable_ = vt; }
-
-	alignas(std::max_align_t) std::byte storage_[SboSize < sizeof(void*) ? sizeof(void*) : SboSize]{};
-	const detail::any_vtable* vtable_ = nullptr;
 };
 
 using any = basic_any<32, true>;
@@ -345,9 +191,7 @@ struct codec<basic_any<SboSize, Copyable>> {
 			vt ? vt->type_name : std::string_view{},
 			vt ? vt->type_hash : 0,
 			vt && vt->encode != nullptr,
-			[&](any_encoder& sub) -> status {
-				return vt->encode(a.raw_ptr(), sub);
-			});
+			[&](any_encoder& sub) -> status { return vt->encode(a.raw_ptr(), sub); });
 	}
 
 	template<typename Dec>

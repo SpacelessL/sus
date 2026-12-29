@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <meta>
 #include <new>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -18,99 +20,193 @@ namespace spaceless {
 
 namespace detail {
 
-template<typename T>
-consteval void collect_spec_methods(std::vector<std::meta::info>& out) {
-	using U = std::remove_cvref_t<T>;
-	constexpr auto r = reflect::type_of<U>();
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-		static_assert(!std::meta::is_virtual(b), "Virtual bases are not supported in any_of specs");
-		using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
-		collect_spec_methods<BaseT>(out);
+struct sbo_vtable_base {
+	std::string_view type_name;
+	void (*destroy)(void* storage) noexcept = nullptr;
+	void (*move)(void* dst, void* src) noexcept = nullptr;
+	void (*copy)(void* dst, const void* src) = nullptr;
+	void* (*ptr)(void* storage) noexcept = nullptr;
+};
+
+template<typename T, size_t SboSize>
+inline constexpr bool sbo_fits_v = sizeof(T) <= SboSize
+	&& alignof(T) <= alignof(std::max_align_t)
+	&& std::is_nothrow_move_constructible_v<T>;
+
+template<typename T, size_t SboSize, typename... Args>
+T* sbo_construct(void* storage, Args&&... args) {
+	if constexpr (sbo_fits_v<T, SboSize>)
+		return std::construct_at(reinterpret_cast<T*>(storage), std::forward<Args>(args)...);
+	else {
+		auto* p = new T(std::forward<Args>(args)...);
+		*reinterpret_cast<T**>(storage) = p;
+		return p;
 	}
-	for (auto m : std::meta::members_of(r, ctx)) {
-		if (std::meta::is_function(m)
-			&& !std::meta::is_special_member_function(m)
-			&& !std::meta::is_operator_function(m)
-			&& !std::meta::is_conversion_function(m)
-			&& !std::meta::is_static_member(m)
-			&& std::meta::is_public(m)
-			&& std::meta::has_identifier(m))
-			out.push_back(m);
+}
+
+template<typename T, size_t SboSize>
+constexpr sbo_vtable_base make_sbo_vtable(std::string_view tname) noexcept {
+	sbo_vtable_base vt{};
+	vt.type_name = tname;
+	vt.destroy = [](void* s) noexcept {
+		if constexpr (sbo_fits_v<T, SboSize>)
+			std::destroy_at(std::launder(reinterpret_cast<T*>(s)));
+		else {
+			auto** p = reinterpret_cast<T**>(s);
+			delete *p;
+			*p = nullptr;
+		}
+	};
+	vt.move = [](void* dst, void* src) noexcept {
+		if constexpr (sbo_fits_v<T, SboSize>) {
+			auto* sp = std::launder(reinterpret_cast<T*>(src));
+			std::construct_at(reinterpret_cast<T*>(dst), std::move(*sp));
+			std::destroy_at(sp);
+		}
+		else {
+			auto** dp = reinterpret_cast<T**>(dst);
+			auto** sp = reinterpret_cast<T**>(src);
+			*dp = *sp;
+			*sp = nullptr;
+		}
+	};
+	if constexpr (std::is_copy_constructible_v<T>) {
+		vt.copy = [](void* dst, const void* src) {
+			if constexpr (sbo_fits_v<T, SboSize>)
+				std::construct_at(reinterpret_cast<T*>(dst), *std::launder(reinterpret_cast<const T*>(src)));
+			else
+				*reinterpret_cast<T**>(dst) = new T(**reinterpret_cast<const T* const*>(src));
+		};
 	}
+	vt.ptr = [](void* s) noexcept -> void* {
+		if constexpr (sbo_fits_v<T, SboSize>)
+			return std::launder(reinterpret_cast<T*>(s));
+		else
+			return *reinterpret_cast<T**>(s);
+	};
+	return vt;
 }
 
-template<typename Spec>
-consteval std::vector<std::meta::info> spec_methods() {
-	std::vector<std::meta::info> out;
-	collect_spec_methods<std::remove_const_t<Spec>>(out);
-	return out;
-}
+template<typename VTable, size_t SboSize, bool Copyable>
+class any_storage {
+public:
+	static constexpr size_t sbo_size = SboSize;
+	static constexpr bool is_copyable = Copyable;
 
-template<typename Spec>
-consteval std::vector<size_t> spec_const_method_indices() {
-	auto all = spec_methods<Spec>();
-	std::vector<size_t> out;
-	for (size_t i = 0; i < all.size(); ++i)
-		if (std::meta::is_const(all[i]))
-			out.push_back(i);
-	return out;
-}
+	any_storage() noexcept = default;
+	~any_storage() { reset(); }
 
-template<typename T>
-consteval void collect_candidate_methods(std::string_view target_name, std::vector<std::meta::info>& out) {
+	any_storage(const any_storage& rhs) requires Copyable {
+		if (rhs.vtable_) {
+			rhs.vtable_->copy(storage_, rhs.storage_);
+			vtable_ = rhs.vtable_;
+		}
+	}
+
+	any_storage& operator = (const any_storage& rhs) requires Copyable {
+		if (this != &rhs) {
+			any_storage tmp(rhs);
+			*this = std::move(tmp);
+		}
+		return *this;
+	}
+
+	any_storage(any_storage&& rhs) noexcept {
+		if (rhs.vtable_) {
+			rhs.vtable_->move(storage_, rhs.storage_);
+			vtable_ = std::exchange(rhs.vtable_, nullptr);
+		}
+	}
+
+	any_storage& operator = (any_storage&& rhs) noexcept {
+		if (this != &rhs) {
+			reset();
+			if (rhs.vtable_) {
+				rhs.vtable_->move(storage_, rhs.storage_);
+				vtable_ = std::exchange(rhs.vtable_, nullptr);
+			}
+		}
+		return *this;
+	}
+
+	void reset() noexcept {
+		if (vtable_) {
+			vtable_->destroy(storage_);
+			vtable_ = nullptr;
+		}
+	}
+
+	[[nodiscard]] bool has_value() const noexcept { return vtable_ != nullptr; }
+	[[nodiscard]] explicit operator bool () const noexcept { return has_value(); }
+	[[nodiscard]] std::string_view type_name() const noexcept { return vtable_ ? vtable_->type_name : std::string_view{}; }
+	[[nodiscard]] const VTable* vtable() const noexcept { return vtable_; }
+	[[nodiscard]] void* raw_ptr() noexcept { return vtable_ ? vtable_->ptr(storage_) : nullptr; }
+	[[nodiscard]] const void* raw_ptr() const noexcept { return vtable_ ? vtable_->ptr(const_cast<std::byte*>(storage_)) : nullptr; }
+
+protected:
+	template<typename U, typename... Args>
+	U& emplace_impl(const VTable* vt, Args&&... args) {
+		reset();
+		U* p = sbo_construct<U, SboSize>(storage_, std::forward<Args>(args)...);
+		vtable_ = vt;
+		return *p;
+	}
+
+	[[nodiscard]] void* raw_storage() noexcept { return storage_; }
+	void adopt(const VTable* vt) noexcept { vtable_ = vt; }
+
+	alignas(std::max_align_t) std::byte storage_[SboSize < sizeof(void*) ? sizeof(void*) : SboSize]{};
+	const VTable* vtable_ = nullptr;
+};
+
+template<typename T, bool BasesFirst>
+consteval void collect_public_methods(std::vector<std::meta::info>& out, std::string_view filter = {}) {
 	using U = std::remove_cvref_t<T>;
 	if constexpr (!std::is_class_v<U>) return;
 	else {
 		constexpr auto r = reflect::type_of<U>();
 		constexpr auto ctx = std::meta::access_context::unchecked();
-		for (auto m : std::meta::members_of(r, ctx)) {
-			if (std::meta::is_function(m)
-				&& !std::meta::is_special_member_function(m)
-				&& !std::meta::is_operator_function(m)
-				&& !std::meta::is_conversion_function(m)
-				&& !std::meta::is_static_member(m)
-				&& std::meta::is_public(m)
-				&& std::meta::has_identifier(m)
-				&& std::meta::identifier_of(m) == target_name)
-				out.push_back(m);
-		}
-		template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
-			if constexpr (!std::meta::is_virtual(b)) {
-				using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
-				collect_candidate_methods<BaseT>(target_name, out);
+		auto add_own = [&] {
+			for (auto m : std::meta::members_of(r, ctx)) {
+				if (std::meta::is_function(m)
+					&& !std::meta::is_special_member_function(m)
+					&& !std::meta::is_operator_function(m)
+					&& !std::meta::is_conversion_function(m)
+					&& !std::meta::is_static_member(m)
+					&& std::meta::is_public(m)
+					&& std::meta::has_identifier(m)
+					&& (filter.empty() || std::meta::identifier_of(m) == filter))
+					out.push_back(m);
 			}
-		}
+		};
+		auto add_bases = [&] {
+			template for (constexpr auto b : std::define_static_array(std::meta::bases_of(r, ctx))) {
+				if constexpr (!std::meta::is_virtual(b)) {
+					using BaseT = std::remove_cvref_t<typename [:std::meta::type_of(b):]>;
+					collect_public_methods<BaseT, BasesFirst>(out, filter);
+				}
+			}
+		};
+		if constexpr (BasesFirst) { add_bases(); add_own(); }
+		else { add_own(); add_bases(); }
 	}
 }
 
-template<typename T, std::meta::info TM, typename R, bool IsConst, bool IsNoexcept, typename... Args>
-consteval bool method_matches_sig() noexcept {
-	using ObjT = std::conditional_t<IsConst, const T&, T&>;
-	if constexpr (IsConst && !std::meta::is_const(TM))
-		return false;
-	else if constexpr (IsNoexcept && !std::meta::is_noexcept(TM))
-		return false;
-	else if constexpr (std::is_void_v<R>) {
-		return requires (ObjT obj, Args&&... args) {
-			{ obj.[:TM:](std::forward<Args>(args)...) } -> std::same_as<void>;
-		};
-	}
-	else {
-		return requires (ObjT obj, Args&&... args) {
-			{ obj.[:TM:](std::forward<Args>(args)...) } -> std::convertible_to<R>;
-		};
-	}
+template<typename Spec>
+consteval std::vector<std::meta::info> spec_methods() {
+	static_assert(!reflect::has_virtual_base<std::remove_const_t<Spec>>(), "Virtual bases are not supported in any_of specs");
+	std::vector<std::meta::info> out;
+	collect_public_methods<std::remove_const_t<Spec>, true>(out);
+	return out;
 }
 
 template<typename R, bool IsNoexcept, typename... Args>
 struct any_sig_helper {
-	using mut_ptr_t = R (*)(void*, Args...) noexcept(IsNoexcept);
-	using const_ptr_t = R (*)(const void*, Args...) noexcept(IsNoexcept);
-
 	template<std::meta::info M, bool IsConst>
 	struct slot {
-		using ptr_t = std::conditional_t<IsConst, const_ptr_t, mut_ptr_t>;
+		using ptr_t = std::conditional_t<IsConst,
+			R (*)(const void*, Args...) noexcept(IsNoexcept),
+			R (*)(void*, Args...) noexcept(IsNoexcept)>;
 		std::conditional_t<IsConst, const void*, void*> obj;
 		ptr_t fn;
 
@@ -120,42 +216,27 @@ struct any_sig_helper {
 	};
 
 	template<typename T, std::meta::info M, bool IsConst>
-	static consteval bool has_match() noexcept {
+	static consteval std::optional<std::meta::info> find_match() noexcept {
 		using U = std::remove_cvref_t<T>;
-		if constexpr (!std::is_class_v<U>) return false;
+		if constexpr (!std::is_class_v<U>) return std::nullopt;
 		else {
-			bool found = false;
+			using ObjT = std::conditional_t<IsConst, const U&, U&>;
+			std::optional<std::meta::info> matched;
 			template for (constexpr auto tm : std::define_static_array([] {
 				std::vector<std::meta::info> v;
-				collect_candidate_methods<U>(std::meta::identifier_of(M), v);
+				collect_public_methods<U, false>(v, std::meta::identifier_of(M));
 				return v;
 			}())) {
-				if constexpr (method_matches_sig<U, tm, R, IsConst, IsNoexcept, Args...>())
-					found = true;
-			}
-			return found;
-		}
-	}
-
-	template<typename T, std::meta::info M, bool IsConst>
-	static consteval std::meta::info find_match() {
-		using U = std::remove_cvref_t<T>;
-		std::meta::info matched{};
-		bool found = false;
-		template for (constexpr auto tm : std::define_static_array([] {
-			std::vector<std::meta::info> v;
-			collect_candidate_methods<U>(std::meta::identifier_of(M), v);
-			return v;
-		}())) {
-			if (!found) {
-				if constexpr (method_matches_sig<U, tm, R, IsConst, IsNoexcept, Args...>()) {
-					matched = tm;
-					found = true;
+				if (!matched) {
+					if constexpr ((!IsConst || std::meta::is_const(tm))
+						&& (!IsNoexcept || std::meta::is_noexcept(tm))
+						&& ((std::is_void_v<R> && requires (ObjT o, Args&&... a) { { o.[:tm:](std::forward<Args>(a)...) } -> std::same_as<void>; })
+							|| (!std::is_void_v<R> && requires (ObjT o, Args&&... a) { { o.[:tm:](std::forward<Args>(a)...) } -> std::convertible_to<R>; })))
+						matched = tm;
 				}
 			}
+			return matched;
 		}
-		if (!found) throw "type does not satisfy any_of spec method";
-		return matched;
 	}
 
 	template<typename T, std::meta::info TM, bool IsConst>
@@ -168,7 +249,7 @@ struct any_sig_helper {
 
 	template<typename T, std::meta::info M, bool IsConst>
 	static constexpr auto make_thunk() noexcept {
-		constexpr auto tm = find_match<T, M, IsConst>();
+		constexpr auto tm = *find_match<T, M, IsConst>();
 		return &thunk_impl<std::remove_cvref_t<T>, tm, IsConst>;
 	}
 };
@@ -176,21 +257,15 @@ struct any_sig_helper {
 template<std::meta::info M>
 consteval auto deduce_any_sig() {
 	using R = typename [:std::meta::return_type_of(M):];
-	constexpr bool is_nx = std::meta::is_noexcept(M);
 	constexpr auto params = std::define_static_array(std::meta::parameters_of(M));
 	return [&]<size_t... Is>(std::index_sequence<Is...>) {
-		return any_sig_helper<R, is_nx, typename [:std::meta::type_of(params[Is]):]...>{};
+		return any_sig_helper<R, std::meta::is_noexcept(M), typename [:std::meta::type_of(params[Is]):]...>{};
 	}(std::make_index_sequence<params.size()>{});
 }
 
-template<std::meta::info M>
-using any_sig_t = decltype(deduce_any_sig<M>());
-
-template<std::meta::info M>
-using any_slot_t = typename any_sig_t<M>::template slot<M, std::meta::is_const(M)>;
-
-template<std::meta::info M>
-using any_fn_ptr_t = typename any_slot_t<M>::ptr_t;
+template<std::meta::info M> using any_sig_t = decltype(deduce_any_sig<M>());
+template<std::meta::info M> using any_slot_t = typename any_sig_t<M>::template slot<M, std::meta::is_const(M)>;
+template<std::meta::info M> using any_fn_ptr_t = typename any_slot_t<M>::ptr_t;
 
 template<std::meta::info... Ms>
 struct overload_slot : any_slot_t<Ms>... {
@@ -207,8 +282,7 @@ consteval std::vector<method_group> group_methods() {
 	auto all = spec_methods<Spec>();
 	std::vector<method_group> groups;
 	for (size_t i = 0; i < all.size(); ++i) {
-		if (ConstOnly && !std::meta::is_const(all[i]))
-			continue;
+		if (ConstOnly && !std::meta::is_const(all[i])) continue;
 		std::string_view nm = std::meta::identifier_of(all[i]);
 		bool merged = false;
 		for (auto& g : groups) {
@@ -218,8 +292,7 @@ consteval std::vector<method_group> group_methods() {
 				break;
 			}
 		}
-		if (!merged)
-			groups.push_back({ nm, { i } });
+		if (!merged) groups.push_back({ nm, { i } });
 	}
 	return groups;
 }
@@ -229,21 +302,15 @@ consteval auto group_indices_array() {
 	constexpr size_t K = group_methods<Spec, ConstOnly>()[GroupIdx].indices.size();
 	auto groups = group_methods<Spec, ConstOnly>();
 	std::array<size_t, K> arr{};
-	for (size_t j = 0; j < K; ++j)
-		arr[j] = groups[GroupIdx].indices[j];
+	for (size_t j = 0; j < K; ++j) arr[j] = groups[GroupIdx].indices[j];
 	return arr;
 }
 
 consteval std::string make_vt_field_name(size_t i) {
 	std::string s = "m_";
-	size_t v = i;
-	std::string digits;
-	do {
-		digits.push_back(static_cast<char>('0' + (v % 10)));
-		v /= 10;
-	} while (v > 0);
-	for (size_t k = digits.size(); k > 0; --k)
-		s.push_back(digits[k - 1]);
+	size_t base = s.size();
+	do { s.push_back(static_cast<char>('0' + (i % 10))); i /= 10; } while (i > 0);
+	for (size_t l = base, r = s.size() - 1; l < r; ++l, --r) std::swap(s[l], s[r]);
 	return s;
 }
 
@@ -271,8 +338,7 @@ struct any_of_types {
 					member_t = std::meta::substitute(^^any_slot_t, { std::meta::reflect_constant(all[g.indices[0]]) });
 				else {
 					std::vector<std::meta::info> args;
-					for (size_t idx : g.indices)
-						args.push_back(std::meta::reflect_constant(all[idx]));
+					for (size_t idx : g.indices) args.push_back(std::meta::reflect_constant(all[idx]));
 					member_t = std::meta::substitute(^^overload_slot, args);
 				}
 				px_specs.push_back(std::meta::data_member_spec(member_t, { .name = g.name }));
@@ -285,25 +351,17 @@ struct any_of_types {
 };
 
 template<typename Spec>
-struct any_of_owned_vtable {
-	using method_vtable_t = typename any_of_types<std::remove_const_t<Spec>>::method_vtable;
-
-	std::string_view type_name;
-	void (*destroy)(void* storage) noexcept = nullptr;
-	void (*move)(void* dst, void* src) noexcept = nullptr;
-	void (*copy)(void* dst, const void* src) = nullptr;
-	void* (*ptr)(void* storage) noexcept = nullptr;
-	method_vtable_t methods{};
+struct any_of_vtable : sbo_vtable_base {
+	typename any_of_types<std::remove_const_t<Spec>>::method_vtable methods{};
 };
 
 template<typename T, typename Spec>
 consteval bool models_spec() noexcept {
-	using U = std::remove_cvref_t<T>;
 	constexpr bool const_only = std::is_const_v<Spec>;
 	bool ok = true;
 	template for (constexpr auto m : std::define_static_array(spec_methods<Spec>())) {
 		if constexpr (!const_only || std::meta::is_const(m)) {
-			if constexpr (!any_sig_t<m>::template has_match<U, m, std::meta::is_const(m)>())
+			if constexpr (!any_sig_t<m>::template find_match<T, m, std::meta::is_const(m)>().has_value())
 				ok = false;
 		}
 	}
@@ -317,8 +375,7 @@ constexpr typename any_of_types<std::remove_const_t<Spec>>::method_vtable make_m
 	constexpr bool const_only = std::is_const_v<Spec>;
 	vt_t res{};
 	constexpr auto all = std::define_static_array(spec_methods<PlainSpec>());
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	constexpr auto fields = std::define_static_array(std::meta::nonstatic_data_members_of(^^vt_t, ctx));
+	constexpr auto fields = std::define_static_array(std::meta::nonstatic_data_members_of(^^vt_t, std::meta::access_context::unchecked()));
 	[&]<size_t... Is>(std::index_sequence<Is...>) {
 		(([&] {
 			constexpr auto M = all[Is];
@@ -335,105 +392,49 @@ const typename any_of_types<std::remove_const_t<Spec>>::method_vtable* get_metho
 	return &vt;
 }
 
+template<typename Spec, typename T, size_t SboSize>
+const any_of_vtable<Spec>* get_any_of_vtable() noexcept {
+	static constexpr any_of_vtable<Spec> vt{
+		make_sbo_vtable<T, SboSize>(reflect::qualified_name_of<T>()),
+		make_method_vtable<Spec, T>(),
+	};
+	return &vt;
+}
+
 template<typename Spec, bool ConstOnly, size_t GroupIdx, typename PtrT, size_t... Js>
 auto make_overload_slot(PtrT obj, const typename any_of_types<Spec>::method_vtable* vt, std::index_sequence<Js...>) noexcept {
 	using vt_t = typename any_of_types<Spec>::method_vtable;
 	constexpr auto all = std::define_static_array(spec_methods<Spec>());
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	constexpr auto vt_fields = std::define_static_array(std::meta::nonstatic_data_members_of(^^vt_t, ctx));
+	constexpr auto vt_fields = std::define_static_array(std::meta::nonstatic_data_members_of(^^vt_t, std::meta::access_context::unchecked()));
 	constexpr auto idxs = group_indices_array<Spec, ConstOnly, GroupIdx>();
-	return overload_slot<all[idxs[Js]]...>{
-		any_slot_t<all[idxs[Js]]>{ obj, vt->[:vt_fields[idxs[Js]]:] }...
-	};
+	return overload_slot<all[idxs[Js]]...>{ any_slot_t<all[idxs[Js]]>{ obj, vt->[:vt_fields[idxs[Js]]:] }... };
 }
 
 template<typename Spec, bool ConstOnly, size_t GroupIdx, typename PtrT>
 auto make_group_slot(PtrT obj, const typename any_of_types<Spec>::method_vtable* vt) noexcept {
 	using vt_t = typename any_of_types<Spec>::method_vtable;
 	constexpr auto all = std::define_static_array(spec_methods<Spec>());
-	constexpr auto ctx = std::meta::access_context::unchecked();
-	constexpr auto vt_fields = std::define_static_array(std::meta::nonstatic_data_members_of(^^vt_t, ctx));
+	constexpr auto vt_fields = std::define_static_array(std::meta::nonstatic_data_members_of(^^vt_t, std::meta::access_context::unchecked()));
 	constexpr auto idxs = group_indices_array<Spec, ConstOnly, GroupIdx>();
-	if constexpr (idxs.size() == 1) {
-		constexpr size_t I = idxs[0];
-		return any_slot_t<all[I]>{ obj, vt->[:vt_fields[I]:] };
-	}
+	if constexpr (idxs.size() == 1)
+		return any_slot_t<all[idxs[0]]>{ obj, vt->[:vt_fields[idxs[0]]:] };
 	else
 		return make_overload_slot<Spec, ConstOnly, GroupIdx>(obj, vt, std::make_index_sequence<idxs.size()>{});
 }
 
 template<typename Spec, bool ConstOnly, typename PtrT>
-auto make_proxy_obj(PtrT obj, const typename any_of_types<Spec>::method_vtable* vt) noexcept {
+auto make_proxy_holder(PtrT obj, const typename any_of_types<Spec>::method_vtable* vt) noexcept {
 	using px_t = std::conditional_t<ConstOnly,
 		typename any_of_types<Spec>::const_proxy,
 		typename any_of_types<Spec>::proxy>;
+	struct holder {
+		px_t px;
+		const px_t* operator -> () const noexcept { return &px; }
+	};
 	constexpr size_t G = group_methods<Spec, ConstOnly>().size();
-	return [&]<size_t... Gs>(std::index_sequence<Gs...>) {
+	return holder{ [&]<size_t... Gs>(std::index_sequence<Gs...>) {
 		return px_t{ make_group_slot<Spec, ConstOnly, Gs>(obj, vt)... };
-	}(std::make_index_sequence<G>{});
-}
-
-template<typename Px>
-struct proxy_holder {
-	Px px;
-	const Px* operator -> () const noexcept { return &px; }
-};
-
-template<typename T, size_t SboSize>
-inline constexpr bool any_of_use_sbo_v = sizeof(T) <= SboSize
-	&& alignof(T) <= alignof(std::max_align_t)
-	&& std::is_nothrow_move_constructible_v<T>;
-
-template<typename Spec, typename T, size_t SboSize>
-const any_of_owned_vtable<Spec>* get_owned_vtable() noexcept {
-	using vt_t = any_of_owned_vtable<Spec>;
-	static constexpr vt_t vt = [] {
-		vt_t res{};
-		res.type_name = reflect::qualified_name_of<T>();
-		res.destroy = [](void* s) noexcept {
-			if constexpr (any_of_use_sbo_v<T, SboSize>)
-				std::destroy_at(std::launder(reinterpret_cast<T*>(s)));
-			else {
-				auto** p = reinterpret_cast<T**>(s);
-				delete *p;
-				*p = nullptr;
-			}
-		};
-		res.move = [](void* dst, void* src) noexcept {
-			if constexpr (any_of_use_sbo_v<T, SboSize>) {
-				auto* sp = std::launder(reinterpret_cast<T*>(src));
-				std::construct_at(reinterpret_cast<T*>(dst), std::move(*sp));
-				std::destroy_at(sp);
-			}
-			else {
-				auto** dp = reinterpret_cast<T**>(dst);
-				auto** sp = reinterpret_cast<T**>(src);
-				*dp = *sp;
-				*sp = nullptr;
-			}
-		};
-		if constexpr (std::is_copy_constructible_v<T>) {
-			res.copy = [](void* dst, const void* src) {
-				if constexpr (any_of_use_sbo_v<T, SboSize>) {
-					const auto* sp = std::launder(reinterpret_cast<const T*>(src));
-					std::construct_at(reinterpret_cast<T*>(dst), *sp);
-				}
-				else {
-					const auto* const* sp = reinterpret_cast<const T* const*>(src);
-					*reinterpret_cast<T**>(dst) = new T(**sp);
-				}
-			};
-		}
-		res.ptr = [](void* s) noexcept -> void* {
-			if constexpr (any_of_use_sbo_v<T, SboSize>)
-				return std::launder(reinterpret_cast<T*>(s));
-			else
-				return *reinterpret_cast<T**>(s);
-		};
-		res.methods = make_method_vtable<Spec, T>();
-		return res;
-	}();
-	return &vt;
+	}(std::make_index_sequence<G>{}) };
 }
 
 }
@@ -478,7 +479,7 @@ public:
 
 	auto operator -> () const noexcept {
 		DASSERT(has_value(), "dereferencing empty any_ref");
-		return detail::proxy_holder{ detail::make_proxy_obj<plain_spec_t, is_const_spec>(obj_, vt_) };
+		return detail::make_proxy_holder<plain_spec_t, is_const_spec>(obj_, vt_);
 	}
 
 private:
@@ -487,65 +488,22 @@ private:
 };
 
 template<typename Spec, size_t SboSize = 32, bool Copyable = true>
-class basic_any_of {
+class basic_any_of : public detail::any_storage<detail::any_of_vtable<Spec>, SboSize, Copyable> {
 	static_assert(!std::is_const_v<Spec>, "basic_any_of Spec should not be const-qualified");
-	using vt_t = detail::any_of_owned_vtable<Spec>;
+	using base_t = detail::any_storage<detail::any_of_vtable<Spec>, SboSize, Copyable>;
 
 public:
-	static constexpr size_t sbo_size = SboSize;
-	static constexpr bool is_copyable = Copyable;
-
-	basic_any_of() noexcept = default;
+	using base_t::base_t;
 	basic_any_of(std::nullptr_t) noexcept {}
-	~basic_any_of() { reset(); }
-
-	basic_any_of(const basic_any_of& rhs) requires Copyable {
-		if (rhs.vtable_) {
-			rhs.vtable_->copy(storage_, rhs.storage_);
-			vtable_ = rhs.vtable_;
-		}
-	}
-
-	basic_any_of& operator = (const basic_any_of& rhs) requires Copyable {
-		if (this != &rhs) {
-			basic_any_of tmp(rhs);
-			*this = std::move(tmp);
-		}
-		return *this;
-	}
-
-	basic_any_of(basic_any_of&& rhs) noexcept {
-		if (rhs.vtable_) {
-			rhs.vtable_->move(storage_, rhs.storage_);
-			vtable_ = std::exchange(rhs.vtable_, nullptr);
-		}
-	}
-
-	basic_any_of& operator = (basic_any_of&& rhs) noexcept {
-		if (this != &rhs) {
-			reset();
-			if (rhs.vtable_) {
-				rhs.vtable_->move(storage_, rhs.storage_);
-				vtable_ = std::exchange(rhs.vtable_, nullptr);
-			}
-		}
-		return *this;
-	}
 
 	template<typename T, typename U = std::decay_t<T>>
-	requires (!std::same_as<U, basic_any_of>
-		&& !std::same_as<U, std::nullptr_t>
-		&& (!Copyable || std::is_copy_constructible_v<U>)
-		&& Models<U, Spec>)
-	basic_any_of(T&& value) {
-		emplace<U>(std::forward<T>(value));
-	}
+	requires (!std::same_as<U, basic_any_of> && !std::same_as<U, std::nullptr_t>
+		&& (!Copyable || std::is_copy_constructible_v<U>) && Models<U, Spec>)
+	basic_any_of(T&& value) { emplace<U>(std::forward<T>(value)); }
 
 	template<typename T, typename U = std::decay_t<T>>
-	requires (!std::same_as<U, basic_any_of>
-		&& !std::same_as<U, std::nullptr_t>
-		&& (!Copyable || std::is_copy_constructible_v<U>)
-		&& Models<U, Spec>)
+	requires (!std::same_as<U, basic_any_of> && !std::same_as<U, std::nullptr_t>
+		&& (!Copyable || std::is_copy_constructible_v<U>) && Models<U, Spec>)
 	basic_any_of& operator = (T&& value) {
 		basic_any_of tmp(std::forward<T>(value));
 		*this = std::move(tmp);
@@ -556,83 +514,51 @@ public:
 	requires ((!Copyable || std::is_copy_constructible_v<std::decay_t<T>>) && Models<std::decay_t<T>, Spec>)
 	std::decay_t<T>& emplace(Args&&... args) {
 		using U = std::decay_t<T>;
-		reset();
-		U* p = nullptr;
-		if constexpr (detail::any_of_use_sbo_v<U, SboSize>)
-			p = std::construct_at(reinterpret_cast<U*>(storage_), std::forward<Args>(args)...);
-		else {
-			p = new U(std::forward<Args>(args)...);
-			*reinterpret_cast<U**>(storage_) = p;
-		}
-		vtable_ = detail::get_owned_vtable<Spec, U, SboSize>();
-		return *p;
+		return this->template emplace_impl<U>(detail::get_any_of_vtable<Spec, U, SboSize>(), std::forward<Args>(args)...);
 	}
-
-	void reset() noexcept {
-		if (vtable_) {
-			vtable_->destroy(storage_);
-			vtable_ = nullptr;
-		}
-	}
-
-	[[nodiscard]] bool has_value() const noexcept { return vtable_ != nullptr; }
-	[[nodiscard]] explicit operator bool () const noexcept { return has_value(); }
-	[[nodiscard]] std::string_view type_name() const noexcept { return vtable_ ? vtable_->type_name : std::string_view{}; }
 
 	template<typename T>
 	[[nodiscard]] bool is() const noexcept {
-		using U = std::decay_t<T>;
-		return vtable_ && vtable_->type_name == reflect::qualified_name_of<U>();
+		return this->vtable_ && this->vtable_->type_name == reflect::qualified_name_of<std::decay_t<T>>();
 	}
 
 	template<typename T>
-	[[nodiscard]] T* try_as() noexcept {
-		return is<T>() ? static_cast<T*>(vtable_->ptr(storage_)) : nullptr;
-	}
+	[[nodiscard]] T* try_as() noexcept { return is<T>() ? static_cast<T*>(this->raw_ptr()) : nullptr; }
 
 	template<typename T>
-	[[nodiscard]] const T* try_as() const noexcept {
-		return is<T>() ? static_cast<const T*>(vtable_->ptr(const_cast<std::byte*>(storage_))) : nullptr;
-	}
+	[[nodiscard]] const T* try_as() const noexcept { return is<T>() ? static_cast<const T*>(this->raw_ptr()) : nullptr; }
 
 	template<typename T>
 	[[nodiscard]] T& as() {
 		auto* p = try_as<T>();
-		ASSERT(p != nullptr, "spaceless::any_of type mismatch", type_name(), reflect::qualified_name_of<T>());
+		ASSERT(p != nullptr, "spaceless::any_of type mismatch", this->type_name(), reflect::qualified_name_of<T>());
 		return *p;
 	}
 
 	template<typename T>
 	[[nodiscard]] const T& as() const {
 		auto* p = try_as<T>();
-		ASSERT(p != nullptr, "spaceless::any_of type mismatch", type_name(), reflect::qualified_name_of<T>());
+		ASSERT(p != nullptr, "spaceless::any_of type mismatch", this->type_name(), reflect::qualified_name_of<T>());
 		return *p;
 	}
 
 	auto operator -> () noexcept {
-		DASSERT(has_value(), "dereferencing empty any_of");
-		return detail::proxy_holder{ detail::make_proxy_obj<Spec, false>(vtable_->ptr(storage_), &vtable_->methods) };
+		DASSERT(this->has_value(), "dereferencing empty any_of");
+		return detail::make_proxy_holder<Spec, false>(this->raw_ptr(), &this->vtable_->methods);
 	}
 
 	auto operator -> () const noexcept {
-		DASSERT(has_value(), "dereferencing empty any_of");
-		return detail::proxy_holder{ detail::make_proxy_obj<Spec, true>(
-			static_cast<const void*>(vtable_->ptr(const_cast<std::byte*>(storage_))), &vtable_->methods) };
+		DASSERT(this->has_value(), "dereferencing empty any_of");
+		return detail::make_proxy_holder<Spec, true>(this->raw_ptr(), &this->vtable_->methods);
 	}
 
 	operator any_ref<Spec> () noexcept {
-		return has_value() ? any_ref<Spec>(vtable_->ptr(storage_), &vtable_->methods) : any_ref<Spec>{};
+		return this->has_value() ? any_ref<Spec>(this->raw_ptr(), &this->vtable_->methods) : any_ref<Spec>{};
 	}
 
 	operator any_ref<const Spec> () const noexcept {
-		return has_value()
-			? any_ref<const Spec>(static_cast<const void*>(vtable_->ptr(const_cast<std::byte*>(storage_))), &vtable_->methods)
-			: any_ref<const Spec>{};
+		return this->has_value() ? any_ref<const Spec>(this->raw_ptr(), &this->vtable_->methods) : any_ref<const Spec>{};
 	}
-
-private:
-	alignas(std::max_align_t) std::byte storage_[SboSize < sizeof(void*) ? sizeof(void*) : SboSize]{};
-	const vt_t* vtable_ = nullptr;
 };
 
 template<typename Spec, size_t SboSize = 32>

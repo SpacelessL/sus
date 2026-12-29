@@ -95,19 +95,21 @@ auto s = enum_to_string(p);            // "read|write"
 auto parsed = enum_from_string<Perm>("read|exec");
 ```
 
-### Type-Erased `any`, `unique_any`, `any_of` & `any_ref` (`sus/any.hpp`, `sus/any_of.hpp`)
-- **`any` / `unique_any`:** Small-buffer-optimized type-erased values with cross-TU P2996 type identity (`type_id`) and format-agnostic serialization via `ser::any_encoder` / `ser::any_decoder`.
-- **`any_of<Spec>` / `unique_any_of<Spec>` / `any_ref<Spec>` (`any_ref<const Spec>`):** Zero-inheritance P2996 interface type erasure synthesized via `std::meta::define_aggregate` (supporting overloaded methods, `const`/`noexcept` enforcement, spec inheritance, and `Models<T, Spec>`).
+### Type-Erased `any<Spec>` (`sus/any.hpp`)
+One unified P2996 type-erased template covering value erasure, interface erasure (`std::meta::define_aggregate`), move-only ownership, and non-owning views:
+- `any<>` / `any<move_only>`: SBO value erasure with cross-TU P2996 `type_id` and format-agnostic serialization (`ser::any_encoder` / `ser::any_decoder`).
+- `any<Spec>`: Owning SBO interface erasure — copyable iff `Spec` is copy-constructible (inherit `move_only` or `= delete` copy ctor for move-only).
+- `any<Spec&>` / `any<const Spec&>`: 16-byte non-owning view (`const Spec&` exposes only `const` methods).
 
 ```cpp
-struct WriterSpec {
+struct WriterSpec : move_only {
 	io::status write(std::span<const std::byte>);
 	io::status write(std::string_view);
 	io::status flush();
 };
 
 io::string_writer sw;
-any_ref<WriterSpec> w = sw;
+any<WriterSpec&> w = sw;
 (void)w->write("hello");
 (void)w->flush();
 ```

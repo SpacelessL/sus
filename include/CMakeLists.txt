@@ -26,7 +26,6 @@ add_library(sus
 	sus/serialize/text.hpp
 	sus/serialize/pipeline.hpp
 	sus/serialize/cli.hpp
-	sus/any_of.hpp
 	sus/any.hpp
 	sus/any.cpp
 	sus/macro.hpp

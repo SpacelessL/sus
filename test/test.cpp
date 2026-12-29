@@ -523,42 +523,42 @@ struct [[=ut::tag("ser")]] serialize_tests : ut::suite<serialize_tests> {
 			}
 		}
 
-		spaceless::any sa = ns_alpha::State{ 11 };
-		spaceless::any sb = ns_beta::State{ "beta" };
+		spaceless::any<> sa = ns_alpha::State{ 11 };
+		spaceless::any<> sb = ns_beta::State{ "beta" };
 		ASSERT(sa.type_name() == "ns_alpha::State");
 		ASSERT(sb.type_name() == "ns_beta::State");
-		ASSERT(ser::from_binary<spaceless::any>(ser::to_binary(sa).value()).value() == sa);
-		ASSERT(ser::from_json<spaceless::any>(ser::to_json(sb).value()).value() == sb);
+		ASSERT(ser::from_binary<spaceless::any<>>(ser::to_binary(sa).value()).value() == sa);
+		ASSERT(ser::from_json<spaceless::any<>>(ser::to_json(sb).value()).value() == sb);
 
 		register_any_type<CustomWireId>();
-		ASSERT(ser::from_json<spaceless::any>(R"({"$type":"sus.test.custom.v1","$value":{"v":55}})").value().as<CustomWireId>() == CustomWireId{ 55 });
+		ASSERT(ser::from_json<spaceless::any<>>(R"({"$type":"sus.test.custom.v1","$value":{"v":55}})").value().as<CustomWireId>() == CustomWireId{ 55 });
 
-		spaceless::any self = std::string("self_assign_long_string_payload_for_heap");
+		spaceless::any<> self = std::string("self_assign_long_string_payload_for_heap");
 		self = self.as<std::string>();
 		ASSERT(self.as<std::string>() == "self_assign_long_string_payload_for_heap");
 
-		unique_any ua;
+		spaceless::any<move_only> ua;
 		ua.emplace<MoveOnlyWire>(88);
 		auto ua_bin = ser::to_binary(ua).value();
-		ASSERT(ser::from_binary<unique_any>(ua_bin).value().as<MoveOnlyWire>().x == 88);
-		ASSERT(!ser::from_binary<spaceless::any>(ua_bin).has_value());
+		ASSERT(ser::from_binary<spaceless::any<move_only>>(ua_bin).value().as<MoveOnlyWire>().x == 88);
+		ASSERT(!ser::from_binary<spaceless::any<>>(ua_bin).has_value());
 
-		spaceless::any rich_any = ri;
-		ASSERT(ser::from_binary<spaceless::any>(ser::to_binary(rich_any).value()).value().as<RichItem>() == ri);
-		ASSERT(ser::from_json<spaceless::any>(ser::to_json(rich_any).value()).value().as<RichItem>() == ri);
-		ASSERT(ser::from_json<spaceless::any>(ser::to_json(rich_any, { .pretty = true }).value()).value().as<RichItem>() == ri);
+		spaceless::any<> rich_any = ri;
+		ASSERT(ser::from_binary<spaceless::any<>>(ser::to_binary(rich_any).value()).value().as<RichItem>() == ri);
+		ASSERT(ser::from_json<spaceless::any<>>(ser::to_json(rich_any).value()).value().as<RichItem>() == ri);
+		ASSERT(ser::from_json<spaceless::any<>>(ser::to_json(rich_any, { .pretty = true }).value()).value().as<RichItem>() == ri);
 		ASSERT(ser::to_text(rich_any) == ser::to_text(ri));
 
 		using IntMap = std::map<int, std::string>;
 		IntMap imap = { { 1, "one" }, { 2, "two" } };
-		spaceless::any map_any = imap;
-		ASSERT(ser::from_binary<spaceless::any>(ser::to_binary(map_any).value()).value().as<IntMap>() == imap);
-		ASSERT(ser::from_json<spaceless::any>(ser::to_json(map_any).value()).value().as<IntMap>() == imap);
+		spaceless::any<> map_any = imap;
+		ASSERT(ser::from_binary<spaceless::any<>>(ser::to_binary(map_any).value()).value().as<IntMap>() == imap);
+		ASSERT(ser::from_json<spaceless::any<>>(ser::to_json(map_any).value()).value().as<IntMap>() == imap);
 
-		spaceless::any nested_any;
-		nested_any.emplace<spaceless::any>(ns_alpha::State{ 42 });
-		ASSERT(ser::from_binary<spaceless::any>(ser::to_binary(nested_any).value()).value().as<spaceless::any>().as<ns_alpha::State>() == ns_alpha::State{ 42 });
-		ASSERT(ser::from_json<spaceless::any>(ser::to_json(nested_any).value()).value().as<spaceless::any>().as<ns_alpha::State>() == ns_alpha::State{ 42 });
+		spaceless::any<> nested_any;
+		nested_any.emplace<spaceless::any<>>(ns_alpha::State{ 42 });
+		ASSERT(ser::from_binary<spaceless::any<>>(ser::to_binary(nested_any).value()).value().as<spaceless::any<>>().as<ns_alpha::State>() == ns_alpha::State{ 42 });
+		ASSERT(ser::from_json<spaceless::any<>>(ser::to_json(nested_any).value()).value().as<spaceless::any<>>().as<ns_alpha::State>() == ns_alpha::State{ 42 });
 	}
 
 	void test_cli_roundtrip() {
@@ -843,6 +843,8 @@ struct ReadWriteSpec : ReadSpec {
 	void put(std::string_view s);
 };
 
+struct MoveOnlyReadWriteSpec : move_only, ReadWriteSpec {};
+
 struct SmallBox {
 	int v = 0;
 	int value() const noexcept { return v; }
@@ -865,75 +867,82 @@ struct MoveOnlyBox {
 	void put(std::string_view s) { *p += static_cast<int>(s.size()); }
 };
 
-struct SimpleWriterSpec {
+struct SimpleWriterSpec : move_only {
 	io::status write(std::span<const std::byte>);
 	io::status write(std::string_view);
 	io::status flush();
 };
 
 struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_bench_tests> {
-	void test_any_of_and_any_ref() {
+	void test_any_spec_and_refs() {
+		static_assert(std::is_copy_constructible_v<spaceless::any<>>);
+		static_assert(sizeof(spaceless::any<>) == spaceless::any<>::sbo_size + sizeof(void*));
+		static_assert(sizeof(spaceless::any<copyable, 0>) == 2 * sizeof(void*));
+		static_assert(sizeof(spaceless::any<ReadWriteSpec&>) == 2 * sizeof(void*));
+		static_assert(!std::is_copy_constructible_v<spaceless::any<move_only>>);
+		static_assert(std::is_copy_constructible_v<spaceless::any<ReadWriteSpec>>);
+		static_assert(!std::is_copy_constructible_v<spaceless::any<MoveOnlyReadWriteSpec>>);
 		static_assert(Models<SmallBox, ReadWriteSpec>);
 		static_assert(Models<BigBox, ReadWriteSpec>);
-		static_assert(Models<MoveOnlyBox, ReadWriteSpec>);
+		static_assert(Models<MoveOnlyBox, MoveOnlyReadWriteSpec>);
 		static_assert(!Models<int, ReadWriteSpec>);
 		static_assert(Models<io::string_writer, SimpleWriterSpec>);
 		static_assert(!Models<SmallBox, SimpleWriterSpec>);
 
 		SmallBox sb{ 5 };
-		any_ref<ReadWriteSpec> ref = sb;
+		spaceless::any<ReadWriteSpec&> ref = sb;
 		ASSERT(ref.has_value());
 		ref->put(10);
 		ref->put("abc");
 		ASSERT(ref->value() == 18);
 		ASSERT(sb.v == 18);
 
-		any_ref<const ReadWriteSpec> cref = ref;
+		spaceless::any<const ReadWriteSpec&> cref = ref;
 		ASSERT(cref->value() == 18);
 		auto can_put = []<typename H>() consteval { return requires(H& h) { h->put(1); }; };
 		static_assert(can_put.template operator()<decltype(ref)>());
 		static_assert(!can_put.template operator()<decltype(cref)>());
 
-		any_of<ReadWriteSpec> own = SmallBox{ 1 };
+		spaceless::any<ReadWriteSpec> own = SmallBox{ 1 };
 		ASSERT(own.has_value());
 		ASSERT(own.is<SmallBox>());
 		own->put(4);
 		own->put("xy");
 		ASSERT(own->value() == 7);
 
-		any_of<ReadWriteSpec> copy = own;
+		spaceless::any<ReadWriteSpec> copy = own;
 		copy->put(10);
 		ASSERT(own->value() == 7);
 		ASSERT(copy->value() == 17);
 
 		const auto& cown = own;
-		static_assert(!can_put.template operator()<const any_of<ReadWriteSpec>>());
+		static_assert(!can_put.template operator()<const spaceless::any<ReadWriteSpec>>());
 		ASSERT(cown->value() == 7);
 
-		any_of<ReadWriteSpec> heap_own = BigBox{};
+		spaceless::any<ReadWriteSpec> heap_own = BigBox{};
 		heap_own->put(5);
 		heap_own->put("hi");
 		ASSERT(heap_own->value() == 24);
-		any_of<ReadWriteSpec> heap_copy = heap_own;
+		spaceless::any<ReadWriteSpec> heap_copy = heap_own;
 		heap_copy->put(1);
 		ASSERT(heap_own->value() == 24);
 		ASSERT(heap_copy->value() == 26);
 
-		any_ref<ReadWriteSpec> from_own = heap_own;
+		spaceless::any<ReadWriteSpec&> from_own = heap_own;
 		from_own->put(3);
 		ASSERT(heap_own.as<BigBox>().v == 30);
 
-		unique_any_of<ReadWriteSpec> uown;
+		spaceless::any<MoveOnlyReadWriteSpec> uown;
 		uown.emplace<MoveOnlyBox>(std::make_unique<int>(50));
 		uown->put(7);
 		uown->put("123");
 		ASSERT(uown->value() == 60);
-		unique_any_of<ReadWriteSpec> umoved = std::move(uown);
+		spaceless::any<MoveOnlyReadWriteSpec> umoved = std::move(uown);
 		ASSERT(!uown.has_value());
 		ASSERT(umoved->value() == 60);
 
 		io::string_writer sw;
-		any_ref<SimpleWriterSpec> w = sw;
+		spaceless::any<SimpleWriterSpec&> w = sw;
 		ASSERT(w->write("hello ").has_value());
 		ASSERT(w->write(io::as_bytes("world")).has_value());
 		ASSERT(w->flush().has_value());

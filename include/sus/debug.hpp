@@ -85,9 +85,18 @@ inline constexpr bool is_debug_string_v = std::is_same_v<std::remove_cvref_t<T>,
 	|| std::is_same_v<std::remove_cvref_t<T>, std::string_view>;
 
 template<typename T>
+consteval bool is_debug_self_range() {
+	using U = std::remove_cvref_t<T>;
+	if constexpr (std::ranges::range<U>)
+		return std::same_as<std::remove_cvref_t<std::ranges::range_value_t<U>>, U>;
+	else
+		return false;
+}
+
+template<typename T>
 consteval bool is_debug_diffable() {
 	using U = std::remove_cvref_t<T>;
-	if constexpr (is_debug_string_v<U>) return false;
+	if constexpr (is_debug_string_v<U> || is_debug_self_range<U>()) return false;
 	else if constexpr (is_debug_optional_v<U> || is_debug_variant_v<U> || is_debug_tuple_v<U>) return true;
 	else if constexpr (std::ranges::range<U>) return true;
 	else if constexpr (std::is_class_v<U> && std::is_aggregate_v<U> && reflect::has_fields<U>()) return true;
@@ -211,7 +220,7 @@ void debug_diff_collect(const T& a, const T& b, std::string_view path, std::vect
 		return;
 	}
 
-	if constexpr (is_debug_string_v<U>)
+	if constexpr (is_debug_string_v<U> || is_debug_self_range<U>())
 		emit_leaf();
 	else if constexpr (is_debug_optional_v<U>) {
 		if (a.has_value() != b.has_value())

@@ -44,8 +44,12 @@ add_library(sus
 	sus.cpp
 )
 
+add_library(sus::sus ALIAS sus)
 set_target_properties(sus PROPERTIES LINKER_LANGUAGE CXX)
-target_include_directories(sus PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(sus PUBLIC
+	$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+	$<INSTALL_INTERFACE:include>
+)
 
 if(SUS_ENABLE_AUTO_FORMATTER)
 	target_compile_definitions(sus PUBLIC SUS_ENABLE_AUTO_FORMATTER)

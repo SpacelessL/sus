@@ -29,51 +29,53 @@ public:
 	rate_limited_counter(rate_limited_counter&& rhs) noexcept
 		: n_(rhs.n_.load(std::memory_order_relaxed))
 		, last_(rhs.last_.load(std::memory_order_relaxed))
-		, initialized_(rhs.initialized_.load(std::memory_order_relaxed)) {}
+		, init_state_(rhs.init_state_.load(std::memory_order_relaxed)) {}
 	rate_limited_counter& operator = (rate_limited_counter&& rhs) noexcept {
 		n_.store(rhs.n_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 		last_.store(rhs.last_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-		initialized_.store(rhs.initialized_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		init_state_.store(rhs.init_state_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 		return *this;
 	}
 
 	[[nodiscard]] std::optional<result> update(int64_t cur, int64_t interval) noexcept {
-		int64_t last = last_.load(std::memory_order_acquire);
-		bool init = initialized_.load(std::memory_order_acquire);
+		while (true) {
+			uint8_t state = init_state_.load(std::memory_order_acquire);
+			if (state == 0) {
+				if (init_state_.compare_exchange_weak(state, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+					last_.store(cur, std::memory_order_release);
+					init_state_.store(2, std::memory_order_release);
+					return result{ .index = n_.fetch_add(1, std::memory_order_release) + 1, .last = cur, .cur = cur };
+				}
+				continue;
+			}
+			if (state == 1)
+				continue;
 
-		do {
-			if (init) {
+			int64_t last = last_.load(std::memory_order_acquire);
+			do {
 				bool too_soon = interval > 0 && (cur < last || (static_cast<uint64_t>(cur) - static_cast<uint64_t>(last)) < static_cast<uint64_t>(interval));
 				if (too_soon) return std::nullopt;
 				if (interval <= 0 && cur < last) {
 					cur = last;
 					break;
 				}
-			}
-			else {
-				if (!initialized_.compare_exchange_weak(init, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
-					last = last_.load(std::memory_order_acquire);
-					continue;
-				}
-				last_.store(cur, std::memory_order_release);
-				return result{ .index = n_.fetch_add(1, std::memory_order_release) + 1, .last = cur, .cur = cur };
-			}
-		} while (!last_.compare_exchange_weak(last, cur, std::memory_order_acq_rel, std::memory_order_acquire));
+			} while (!last_.compare_exchange_weak(last, cur, std::memory_order_acq_rel, std::memory_order_acquire));
 
-		return result{ .index = n_.fetch_add(1, std::memory_order_release) + 1, .last = last, .cur = cur };
+			return result{ .index = n_.fetch_add(1, std::memory_order_release) + 1, .last = last, .cur = cur };
+		}
 	}
 	[[nodiscard]] int64_t current() const noexcept {
 		return n_.load(std::memory_order_acquire);
 	}
 	void reset() noexcept {
 		n_.store(0, std::memory_order_release);
-		initialized_.store(false, std::memory_order_release);
+		init_state_.store(0, std::memory_order_release);
 		last_.store(0, std::memory_order_release);
 	}
 
 private:
 	std::atomic_int64_t n_ = 0, last_ = 0;
-	std::atomic_bool initialized_ = false;
+	std::atomic_uint8_t init_state_ = 0;
 };
 
 template<typename Clock = std::chrono::steady_clock>

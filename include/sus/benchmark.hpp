@@ -22,6 +22,7 @@
 #include "io.hpp"
 #include "math.hpp"
 #include "reflect.hpp"
+#include "scope_guard.hpp"
 #include "serialize/json.hpp"
 #include "stop_watch.hpp"
 #include "table.hpp"
@@ -274,6 +275,10 @@ result run_measure(Fn&& fn, option opt, std::string name, bool start_paused, boo
 		st.active = true;
 		st.accumulated = duration::zero();
 		st.transitions = 0;
+		SCOPE_EXIT([&] {
+			st.active = false;
+			st.running = false;
+		});
 
 		auto wall_t0 = stop_watch<>::clock::now();
 		if (start_paused) {
@@ -298,7 +303,6 @@ result run_measure(Fn&& fn, option opt, std::string name, bool start_paused, boo
 				st.running = false;
 			}
 		}
-		st.active = false;
 		auto wall_t1 = stop_watch<>::clock::now();
 		return { st.accumulated.count(), duration(wall_t1 - wall_t0).count(), st.transitions };
 	};
@@ -335,6 +339,10 @@ result run_measure_with_setup(SetupFn&& setup, BenchFn&& fn, option opt, std::st
 
 	auto run_batch = [&](size_t iters) -> batch_sample {
 		auto& st = thread_timer_state();
+		SCOPE_EXIT([&] {
+			st.active = false;
+			st.running = false;
+		});
 		auto wall_t0 = stop_watch<>::clock::now();
 		if constexpr (std::invocable<SetupFn&, size_t>) {
 			auto state = setup(iters);
@@ -569,7 +577,7 @@ private:
 		}, opt_, std::move(label), start_paused, is_baseline);
 	}
 
-	std::string_view name_;
+	std::string name_;
 	Fn fn_;
 	option opt_;
 };
@@ -692,16 +700,18 @@ struct baseline_snapshot {
 
 	auto st_cyan = console::style{}.fg(console::color::cyan).bold();
 	for (const auto& cur : current) {
+		std::string unit_suffix = cur.unit.empty() ? std::string{} : ("/" + cur.unit);
 		auto r = tbl.add_row();
 		r["Benchmark"] = table::cell(cur.name).with_style(st_cyan);
-		r["Current"] = format_duration_short(cur.median);
+		r["Current"] = format_duration_short(cur.median) + unit_suffix;
 		auto it = base_map.find(cur.name);
 		if (it != base_map.end() && it->second->median.count() > 0.0 && cur.median.count() > 0.0) {
 			double b_s = it->second->median.count();
 			double c_s = cur.median.count();
 			double sp = b_s / c_s;
 			double pct = (c_s - b_s) / b_s * 100.0;
-			r["Baseline"] = format_duration_short(it->second->median);
+			std::string b_suffix = it->second->unit.empty() ? std::string{} : ("/" + it->second->unit);
+			r["Baseline"] = format_duration_short(it->second->median) + b_suffix;
 			r["Speedup"] = table::cell(std::format("{:.2f}x", sp), sp);
 			r["Delta (%)"] = table::cell(std::format("{:+.1f}%", pct), pct);
 		}

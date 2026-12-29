@@ -12,9 +12,12 @@ namespace spaceless {
 template<typename StopWatch>
 class pause_guard {
 public:
-	explicit pause_guard(StopWatch* p, std::source_location source_location = std::source_location::current()) noexcept
+	explicit pause_guard(StopWatch* p, std::source_location source_location = std::source_location::current()) noexcept(StopWatch::is_nothrow_policy)
 		: p_(p), was_running_(p->running()), source_location_(std::move(source_location)) { p_->pause(source_location_); }
-	~pause_guard() { if (was_running_) p_->resume(source_location_); }
+	~pause_guard() {
+		try { if (was_running_) p_->resume(source_location_); }
+		catch (...) {}
+	}
 
 	pause_guard(const pause_guard&) = delete;
 	pause_guard(pause_guard&&) = delete;
@@ -29,9 +32,12 @@ private:
 template<typename StopWatch>
 class run_guard {
 public:
-	explicit run_guard(StopWatch* p, std::source_location source_location = std::source_location::current()) noexcept
+	explicit run_guard(StopWatch* p, std::source_location source_location = std::source_location::current()) noexcept(StopWatch::is_nothrow_policy)
 		: p_(p), was_paused_(p->paused()), source_location_(std::move(source_location)) { p_->resume(source_location_); }
-	~run_guard() { if (was_paused_) p_->pause(source_location_); }
+	~run_guard() {
+		try { if (was_paused_) p_->pause(source_location_); }
+		catch (...) {}
+	}
 
 	run_guard(const run_guard&) = delete;
 	run_guard(run_guard&&) = delete;
@@ -57,16 +63,16 @@ struct stop_watch_logging {
 		: name(std::move(name)), level(level), source_location(std::move(source_location)) {}
 
 	template<typename StopWatch>
-	void on_action(std::string_view action, StopWatch* stop_watch) const noexcept {
+	void on_action(std::string_view action, StopWatch* stop_watch) const {
 		on_action(action, stop_watch, source_location);
 	}
 
 	template<typename StopWatch>
-	void on_action(std::string_view action, StopWatch* stop_watch, std::source_location source_location) const noexcept {
+	void on_action(std::string_view action, StopWatch* stop_watch, std::source_location source_location) const {
 		log_dispatcher(std::move(source_location)).get_proxy(level)("[{}] {}, total : {}, lap : {}", name, action, stop_watch->elapsed(), stop_watch->lap_elapsed());
 	}
 
-	void on_action(std::string_view action, std::source_location source_location) const noexcept {
+	void on_action(std::string_view action, std::source_location source_location) const {
 		log_dispatcher(std::move(source_location)).get_proxy(level)("[{}] {}", name, action);
 	}
 };
@@ -76,11 +82,12 @@ class stop_watch {
 public:
 	using duration = spaceless::duration;
 	using clock = Clock;
+	static constexpr bool is_nothrow_policy = std::is_same_v<LoggingPolicy, stop_watch_no_logging>;
 
-	stop_watch(bool pause_on_start = false) noexcept requires std::is_same_v<LoggingPolicy, stop_watch_no_logging>
+	stop_watch(bool pause_on_start = false) noexcept requires is_nothrow_policy
 		: past_(duration::zero()) { if (!pause_on_start) resume(); }
 	stop_watch(std::string name, log_level level = log_level::info, bool pause_on_start = false
-		, std::source_location source_location = std::source_location::current()) noexcept requires std::is_same_v<LoggingPolicy, stop_watch_logging>
+		, std::source_location source_location = std::source_location::current()) requires std::is_same_v<LoggingPolicy, stop_watch_logging>
 		: policy_(std::move(name), level, source_location), past_(duration::zero()) { if (!pause_on_start) resume(source_location); }
 
 	stop_watch(const stop_watch&) = delete;
@@ -94,7 +101,7 @@ public:
 	[[nodiscard]] bool paused() const noexcept { return !start_.has_value(); }
 	[[nodiscard]] bool running() const noexcept { return start_.has_value(); }
 
-	void pause(std::source_location source_location = std::source_location::current()) noexcept {
+	void pause(std::source_location source_location = std::source_location::current()) noexcept(is_nothrow_policy) {
 		if (paused()) {
 			policy_.on_action("is already paused", source_location);
 			return;
@@ -103,7 +110,7 @@ public:
 		start_.reset();
 		policy_.on_action("paused", source_location);
 	}
-	void resume(std::source_location source_location = std::source_location::current()) noexcept {
+	void resume(std::source_location source_location = std::source_location::current()) noexcept(is_nothrow_policy) {
 		if (running()) {
 			policy_.on_action("is already running", source_location);
 			return;
@@ -111,15 +118,15 @@ public:
 		start_ = clock::now();
 		policy_.on_action(past_ != duration::zero() ? "resumed" : "started", source_location);
 	}
-	void reset(bool pause_on_start = false, std::source_location source_location = std::source_location::current()) noexcept {
+	void reset(bool pause_on_start = false, std::source_location source_location = std::source_location::current()) noexcept(is_nothrow_policy) {
 		policy_.on_action("reset", this, source_location);
 		start_.reset();
 		past_ = duration::zero();
 		if (!pause_on_start) resume(source_location);
 	}
-	duration lap(std::source_location source_location = std::source_location::current()) noexcept {
+	duration lap(std::source_location source_location = std::source_location::current()) noexcept(is_nothrow_policy) {
 		if (!running()) {
-			policy_.on_action("isn\'t running", source_location);
+			policy_.on_action("isn't running", source_location);
 			return duration::zero();
 		}
 		policy_.on_action("lapped", this, source_location);
@@ -130,11 +137,12 @@ public:
 		return d;
 	}
 
-	[[nodiscard]] auto pause_scope(std::source_location source_location = std::source_location::current()) noexcept { return pause_guard{ this, source_location }; }
-	[[nodiscard]] auto run_scope(std::source_location source_location = std::source_location::current()) noexcept { return run_guard{ this, source_location }; }
+	[[nodiscard]] auto pause_scope(std::source_location source_location = std::source_location::current()) noexcept(is_nothrow_policy) { return pause_guard{ this, source_location }; }
+	[[nodiscard]] auto run_scope(std::source_location source_location = std::source_location::current()) noexcept(is_nothrow_policy) { return run_guard{ this, source_location }; }
 
 	~stop_watch() {
-		policy_.on_action("ended", this);
+		try { policy_.on_action("ended", this); }
+		catch (...) {}
 	}
 
 private:

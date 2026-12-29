@@ -241,6 +241,52 @@ struct [[=ut::tag("core")]] enum_and_core_tests : ut::suite<enum_and_core_tests>
 		for (int& r : make_reference_range(r1, r2)) r += 1;
 		ASSERT(r1 == 11);
 		ASSERT(r2 == 21);
+
+		static_assert(RangeOf<std::vector<int>, int>);
+		static_assert(std::is_same_v<head_of_t<int, double>, int>);
+		static_assert(std::is_same_v<tail_of_t<int, double>, double>);
+
+		std::vector<int> iv = { 1, 2, 3, 4 };
+		accumulator iacc(iv);
+		static_assert(std::is_same_v<decltype(iacc), accumulator<double>>);
+		ASSERT(static_cast<double>(iacc) == approx(10.0));
+
+		auto sg_fn = [] {};
+		using SG = decltype(scope_guard(sg_fn));
+		static_assert(!std::is_copy_constructible_v<SG>);
+		static_assert(std::is_move_constructible_v<SG>);
+		using SGE = decltype(scope_guard_without_exception(sg_fn));
+		static_assert(!std::is_copy_constructible_v<SGE>);
+
+		auto rb = get_random<bool>(false, true);
+		ASSERT(rb == false || rb == true);
+		ASSERT(get_random<bool>(true, true) == true);
+		auto rc_ch = get_random<char>('a', 'z');
+		ASSERT(rc_ch >= 'a' && rc_ch <= 'z');
+		auto rc16 = get_random<char16_t>(u'A', u'Z');
+		ASSERT(rc16 >= u'A' && rc16 <= u'Z');
+		auto rc32 = get_random<char32_t>(U'0', U'9');
+		ASSERT(rc32 >= U'0' && rc32 <= U'9');
+		auto r64 = get_random<uint64_t>(100, 200);
+		ASSERT(r64 >= 100 && r64 <= 200);
+		auto rd = get_random<double>(1.0, 2.0);
+		ASSERT(rd >= 1.0 && rd <= 2.0);
+
+		rate_limited_counter concurrent_rc;
+		std::atomic_int wins{ 0 };
+		std::atomic_bool go{ false };
+		{
+			std::vector<std::jthread> ths;
+			for (int t = 0; t < 8; ++t) {
+				ths.emplace_back([&] {
+					while (!go.load(std::memory_order_acquire)) {}
+					if (concurrent_rc.update(1000, 500).has_value())
+						wins.fetch_add(1, std::memory_order_relaxed);
+				});
+			}
+			go.store(true, std::memory_order_release);
+		}
+		ASSERT(wins.load() == 1);
 	}
 
 	void test_time_and_formatting() {
@@ -836,6 +882,45 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 			ASSERT(1 + 1 == 2);
 		}
 
+		std::filesystem::path pa = "/tmp/a/b";
+		std::filesystem::path pb = "/tmp/a/c";
+		bool path_diff_ok = false;
+		try {
+			spaceless::detail::scoped_expect_throw et;
+			ASSERT(pa == pb);
+		}
+		catch (const assert_error& e) {
+			std::string_view msg = e.what();
+			path_diff_ok = msg.find("[0][0]") == std::string_view::npos;
+		}
+		ASSERT(path_diff_ok);
+
+		struct PlainInner { int k; };
+		struct PlainOuter { PlainInner in; std::string tag; };
+		ASSERT(reflect::struct_equal(PlainOuter{ { 7 }, "ok" }, PlainOuter{ { 7 }, "ok" }));
+		ASSERT(!reflect::struct_equal(PlainOuter{ { 7 }, "ok" }, PlainOuter{ { 8 }, "ok" }));
+
+		io::span_reader sr_lines("first\r\nsecond\nlast");
+		std::string lbuf;
+		ASSERT(io::read_line(sr_lines, lbuf).value());
+		ASSERT(lbuf == "first");
+		ASSERT(io::read_line(sr_lines, lbuf).value());
+		ASSERT(lbuf == "second");
+		ASSERT(io::read_line(sr_lines, lbuf).value());
+		ASSERT(lbuf == "last");
+		ASSERT(!io::read_line(sr_lines, lbuf).value());
+		sr_lines.consume(999);
+		ASSERT(sr_lines.remaining() == 0);
+
+		io::span_reader br_src("alpha\nbeta\r\ngamma");
+		auto br_lines = br_src | io::buffered(8);
+		ASSERT(io::read_line(br_lines, lbuf).value() && lbuf == "alpha");
+		ASSERT(io::read_line(br_lines, lbuf).value() && lbuf == "beta");
+		ASSERT(io::read_line(br_lines, lbuf).value() && lbuf == "gamma");
+		ASSERT(!io::read_line(br_lines, lbuf).value());
+		br_lines.consume(999);
+		ASSERT(br_lines.available() == 0);
+
 		ut::resume_timing();
 		ut::pause_timing();
 	}
@@ -970,6 +1055,19 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		ASSERT(r_cold.short_sample);
 		auto cold_tbl = bench::results_to_table(std::span(&r_cold, 1)).render({ .color = console::mode::never });
 		ASSERT(cold_tbl.find("[short]") != std::string::npos);
+
+		assert_throws<std::runtime_error>([] {
+			"throws"_bench([]() -> int {
+				ut::resume_timing();
+				throw std::runtime_error("bench_fail");
+			}).warmup(0ms).samples(1).run_paused();
+		});
+		auto r_after = "after_throw"_bench([] {
+			volatile int x = 2;
+			return x + 3;
+		}).warmup(1ms).min_time(5ms).samples(4).run();
+		ASSERT(r_after.samples == 4);
+		ASSERT(r_after.median > duration::zero());
 	}
 };
 

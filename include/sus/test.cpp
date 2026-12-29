@@ -336,36 +336,38 @@ run_summary run(const cli_option& opt) {
 		if (use_bar) bar->add(1.0);
 	};
 
-	for (size_t rep = 0; rep < repeats && !stop_requested.load(std::memory_order_acquire); ++rep) {
-		std::vector<const detail::test_case_entry*> parallel_cases;
-		std::vector<const detail::test_case_entry*> serial_cases;
+	std::vector<const detail::test_case_entry*> parallel_cases;
+	std::vector<const detail::test_case_entry*> serial_cases;
+	parallel_cases.reserve(total_runs);
+	serial_cases.reserve(total_runs);
+	for (size_t rep = 0; rep < repeats; ++rep) {
 		for (const auto* e : selected) {
 			if (workers > 1 && !e->is_serial && !e->is_bench)
 				parallel_cases.push_back(e);
 			else
 				serial_cases.push_back(e);
 		}
+	}
 
-		if (!parallel_cases.empty()) {
-			std::atomic_size_t next_idx{ 0 };
-			size_t nthreads = std::min(workers, parallel_cases.size());
-			std::vector<std::jthread> pool;
-			pool.reserve(nthreads);
-			for (size_t t = 0; t < nthreads; ++t) {
-				pool.emplace_back([&] {
-					while (!stop_requested.load(std::memory_order_acquire)) {
-						size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-						if (i >= parallel_cases.size()) break;
-						record_result(execute_one(*parallel_cases[i], opt.break_on_failure));
-					}
-				});
-			}
+	if (!parallel_cases.empty()) {
+		std::atomic_size_t next_idx{ 0 };
+		size_t nthreads = std::min(workers, parallel_cases.size());
+		std::vector<std::jthread> pool;
+		pool.reserve(nthreads);
+		for (size_t t = 0; t < nthreads; ++t) {
+			pool.emplace_back([&] {
+				while (!stop_requested.load(std::memory_order_acquire)) {
+					size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+					if (i >= parallel_cases.size()) break;
+					record_result(execute_one(*parallel_cases[i], opt.break_on_failure));
+				}
+			});
 		}
+	}
 
-		for (const auto* e : serial_cases) {
-			if (stop_requested.load(std::memory_order_acquire)) break;
-			record_result(execute_one(*e, opt.break_on_failure));
-		}
+	for (const auto* e : serial_cases) {
+		if (stop_requested.load(std::memory_order_acquire)) break;
+		record_result(execute_one(*e, opt.break_on_failure));
 	}
 
 	if (use_bar) bar->finish();

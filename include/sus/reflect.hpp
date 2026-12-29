@@ -362,7 +362,16 @@ template<typename T>
 [[nodiscard]] constexpr bool struct_equal(const T& a, const T& b) {
 	bool eq = true;
 	for_each_member_pair(a, b, [&]<std::meta::info>(const auto& va, const auto& vb) {
-		if (eq && !(va == vb)) eq = false;
+		if (!eq) return;
+		using V = std::remove_cvref_t<decltype(va)>;
+		if constexpr (requires { { va == vb } -> std::convertible_to<bool>; }) {
+			if (!static_cast<bool>(va == vb)) eq = false;
+		}
+		else if constexpr (std::is_class_v<V> && has_fields<V>()) {
+			if (!struct_equal(va, vb)) eq = false;
+		}
+		else
+			static_assert(false, "reflect::struct_equal requires members to be equality-comparable or reflected structs");
 	});
 	return eq;
 }

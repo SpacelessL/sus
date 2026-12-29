@@ -63,13 +63,19 @@ status file_writer::set_buffer_size(size_t buffer_size) {
 	if (valid() && pos_ > 0) {
 		if (auto r = flush_buffer(); !r) return r;
 	}
-	buf_cap_ = buffer_size;
-	if (buf_cap_ == 0)
+	if (buffer_size == 0) {
 		buf_.reset();
-	else if (valid())
-		buf_ = std::make_unique_for_overwrite<std::byte[]>(buf_cap_);
-	else
+		buf_cap_ = 0;
+	}
+	else if (valid()) {
+		auto next = std::make_unique_for_overwrite<std::byte[]>(buffer_size);
+		buf_ = std::move(next);
+		buf_cap_ = buffer_size;
+	}
+	else {
 		buf_.reset();
+		buf_cap_ = buffer_size;
+	}
 	return {};
 }
 
@@ -109,8 +115,10 @@ result<std::byte*> file_writer::reserve(size_t n) {
 	if (!buf_ || n > buf_cap_ - pos_) {
 		if (auto r = flush_buffer(); !r) return std::unexpected(r.error());
 		if (!buf_ || n > buf_cap_) {
-			buf_cap_ = std::max(n, buf_cap_ > 0 ? buf_cap_ : size_t(4096));
-			buf_ = std::make_unique_for_overwrite<std::byte[]>(buf_cap_);
+			size_t next_cap = std::max(n, buf_cap_ > 0 ? buf_cap_ : size_t(4096));
+			auto next = std::make_unique_for_overwrite<std::byte[]>(next_cap);
+			buf_ = std::move(next);
+			buf_cap_ = next_cap;
 		}
 	}
 	return buf_.get() + pos_;

@@ -269,8 +269,8 @@ struct std::formatter<spaceless::table> {
 		auto it = ctx.begin();
 		auto end = ctx.end();
 		if (it != end && *it != '}') {
-			std::string_view rem(&*it, static_cast<size_t>(end - it));
-			if (rem.starts_with("csv")) {
+			if ((end - it) >= 3 && it[0] == 'c' && it[1] == 's' && it[2] == 'v'
+				&& ((end - it) == 3 || it[3] == '}')) {
 				as_csv = true;
 				return it + 3;
 			}

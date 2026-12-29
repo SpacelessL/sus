@@ -185,7 +185,14 @@ public:
 		return data_.data() + pos_;
 	}
 
-	void consume(size_t n) noexcept { pos_ += n; }
+	result<std::span<const std::byte>> peek_available() const noexcept {
+		return data_.subspan(pos_);
+	}
+
+	void consume(size_t n) noexcept {
+		size_t rem = remaining();
+		pos_ += n < rem ? n : rem;
+	}
 
 	[[nodiscard]] size_t offset() const noexcept { return pos_; }
 	[[nodiscard]] size_t remaining() const noexcept { return data_.size() - pos_; }
@@ -229,13 +236,13 @@ public:
 	[[nodiscard]] static file_writer adopt(native_handle_t handle, size_t buffer_size = kDefaultBufferSize) {
 		file_writer w(buffer_size);
 		w.handle_.reset(handle);
-		w.ensure_buffer();
+		if (w.valid()) w.ensure_buffer();
 		return w;
 	}
 	[[nodiscard]] static file_writer adopt(platform::unique_handle handle, size_t buffer_size = kDefaultBufferSize) {
 		file_writer w(buffer_size);
 		w.handle_ = std::move(handle);
-		w.ensure_buffer();
+		if (w.valid()) w.ensure_buffer();
 		return w;
 	}
 
@@ -293,13 +300,13 @@ public:
 	[[nodiscard]] static file_reader adopt(native_handle_t handle, size_t buffer_size = kDefaultBufferSize) {
 		file_reader r(buffer_size);
 		r.handle_.reset(handle);
-		r.ensure_buffer();
+		if (r.valid()) r.ensure_buffer();
 		return r;
 	}
 	[[nodiscard]] static file_reader adopt(platform::unique_handle handle, size_t buffer_size = kDefaultBufferSize) {
 		file_reader r(buffer_size);
 		r.handle_ = std::move(handle);
-		r.ensure_buffer();
+		if (r.valid()) r.ensure_buffer();
 		return r;
 	}
 
@@ -546,8 +553,19 @@ public:
 		return buf_.data();
 	}
 
+	result<std::span<const std::byte>> peek_available() {
+		if (head_ == tail_) {
+			auto got = inner_.read_some(buf_);
+			if (!got) return std::unexpected(got.error());
+			head_ = 0;
+			tail_ = *got;
+		}
+		return std::span<const std::byte>{ buf_.data() + head_, tail_ - head_ };
+	}
+
 	void consume(size_t n) noexcept {
-		head_ += n;
+		size_t avail = available();
+		head_ += n < avail ? n : avail;
 	}
 
 	[[nodiscard]] size_t available() const noexcept { return tail_ - head_; }

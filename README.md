@@ -95,8 +95,22 @@ auto s = enum_to_string(p);            // "read|write"
 auto parsed = enum_from_string<Perm>("read|exec");
 ```
 
-### Type-Erased `any` & `unique_any` (`sus/any.hpp`)
-Small-buffer-optimized type-erased containers with cross-TU P2996 type identity (`type_key`) and optional binary/JSON serialization support.
+### Type-Erased `any`, `unique_any`, `any_of` & `any_ref` (`sus/any.hpp`, `sus/any_of.hpp`)
+- **`any` / `unique_any`:** Small-buffer-optimized type-erased values with cross-TU P2996 type identity (`type_id`) and format-agnostic serialization via `ser::any_encoder` / `ser::any_decoder`.
+- **`any_of<Spec>` / `unique_any_of<Spec>` / `any_ref<Spec>` (`any_ref<const Spec>`):** Zero-inheritance P2996 interface type erasure synthesized via `std::meta::define_aggregate` (supporting overloaded methods, `const`/`noexcept` enforcement, spec inheritance, and `Models<T, Spec>`).
+
+```cpp
+struct WriterSpec {
+	io::status write(std::span<const std::byte>);
+	io::status write(std::string_view);
+	io::status flush();
+};
+
+io::string_writer sw;
+any_ref<WriterSpec> w = sw;
+(void)w->write("hello");
+(void)w->flush();
+```
 
 ### Crash-Durable Logging & Crash Handler (`sus/logging.hpp`, `sus/crash.hpp`)
 Async MPSC polling logger with composable sink pipelines, per-callsite rate limiting, zero evaluation when filtered/blocked, and signal/terminate emergency flushing:

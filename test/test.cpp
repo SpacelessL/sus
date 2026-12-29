@@ -834,7 +834,111 @@ struct DerivedCliOpts : BaseCliOpts {
 	bool operator == (const DerivedCliOpts&) const = default;
 };
 
+struct ReadSpec {
+	int value() const noexcept;
+};
+
+struct ReadWriteSpec : ReadSpec {
+	void put(int v);
+	void put(std::string_view s);
+};
+
+struct SmallBox {
+	int v = 0;
+	int value() const noexcept { return v; }
+	void put(int x) { v += x; }
+	void put(std::string_view s) { v += static_cast<int>(s.size()); }
+};
+
+struct BigBox {
+	std::array<uint64_t, 16> pad{};
+	int v = 10;
+	int value() const noexcept { return v; }
+	void put(int x) { v += x * 2; }
+	void put(std::string_view s) { v += static_cast<int>(s.size()) * 2; }
+};
+
+struct MoveOnlyBox {
+	std::unique_ptr<int> p;
+	int value() const noexcept { return p ? *p : 0; }
+	void put(int x) { *p += x; }
+	void put(std::string_view s) { *p += static_cast<int>(s.size()); }
+};
+
+struct SimpleWriterSpec {
+	io::status write(std::span<const std::byte>);
+	io::status write(std::string_view);
+	io::status flush();
+};
+
 struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_bench_tests> {
+	void test_any_of_and_any_ref() {
+		static_assert(Models<SmallBox, ReadWriteSpec>);
+		static_assert(Models<BigBox, ReadWriteSpec>);
+		static_assert(Models<MoveOnlyBox, ReadWriteSpec>);
+		static_assert(!Models<int, ReadWriteSpec>);
+		static_assert(Models<io::string_writer, SimpleWriterSpec>);
+		static_assert(!Models<SmallBox, SimpleWriterSpec>);
+
+		SmallBox sb{ 5 };
+		any_ref<ReadWriteSpec> ref = sb;
+		ASSERT(ref.has_value());
+		ref->put(10);
+		ref->put("abc");
+		ASSERT(ref->value() == 18);
+		ASSERT(sb.v == 18);
+
+		any_ref<const ReadWriteSpec> cref = ref;
+		ASSERT(cref->value() == 18);
+		auto can_put = []<typename H>() consteval { return requires(H& h) { h->put(1); }; };
+		static_assert(can_put.template operator()<decltype(ref)>());
+		static_assert(!can_put.template operator()<decltype(cref)>());
+
+		any_of<ReadWriteSpec> own = SmallBox{ 1 };
+		ASSERT(own.has_value());
+		ASSERT(own.is<SmallBox>());
+		own->put(4);
+		own->put("xy");
+		ASSERT(own->value() == 7);
+
+		any_of<ReadWriteSpec> copy = own;
+		copy->put(10);
+		ASSERT(own->value() == 7);
+		ASSERT(copy->value() == 17);
+
+		const auto& cown = own;
+		static_assert(!can_put.template operator()<const any_of<ReadWriteSpec>>());
+		ASSERT(cown->value() == 7);
+
+		any_of<ReadWriteSpec> heap_own = BigBox{};
+		heap_own->put(5);
+		heap_own->put("hi");
+		ASSERT(heap_own->value() == 24);
+		any_of<ReadWriteSpec> heap_copy = heap_own;
+		heap_copy->put(1);
+		ASSERT(heap_own->value() == 24);
+		ASSERT(heap_copy->value() == 26);
+
+		any_ref<ReadWriteSpec> from_own = heap_own;
+		from_own->put(3);
+		ASSERT(heap_own.as<BigBox>().v == 30);
+
+		unique_any_of<ReadWriteSpec> uown;
+		uown.emplace<MoveOnlyBox>(std::make_unique<int>(50));
+		uown->put(7);
+		uown->put("123");
+		ASSERT(uown->value() == 60);
+		unique_any_of<ReadWriteSpec> umoved = std::move(uown);
+		ASSERT(!uown.has_value());
+		ASSERT(umoved->value() == 60);
+
+		io::string_writer sw;
+		any_ref<SimpleWriterSpec> w = sw;
+		ASSERT(w->write("hello ").has_value());
+		ASSERT(w->write(io::as_bytes("world")).has_value());
+		ASSERT(w->flush().has_value());
+		ASSERT(sw.str() == "hello world");
+	}
 	void test_reflect_utilities_and_cli_inheritance() {
 		static_assert(reflect::is_specialization_of<std::optional<int>, ^^std::optional>());
 		static_assert(reflect::is_specialization_of<std::vector<double>, ^^std::vector>());

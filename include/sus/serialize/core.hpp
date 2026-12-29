@@ -594,4 +594,557 @@ constexpr status deserialize_fn::operator () (Dec& dec, T& value) const {
 		return default_deserialize(dec, value);
 }
 
+class any_encoder;
+class any_decoder;
+
+namespace detail {
+
+using any_enc_cb_t = status (*)(void*, any_encoder&);
+using any_enc_idx_cb_t = status (*)(void*, size_t, any_encoder&);
+using any_dec_cb_t = status (*)(void*, any_decoder&);
+using any_dec_idx_cb_t = status (*)(void*, size_t, any_decoder&);
+using any_dec_str_cb_t = status (*)(void*, std::string_view, any_decoder&);
+using any_dec_factory_cb_t = status (*)(void*, std::string_view, uint64_t, any_decoder&);
+
+struct any_encoder_vtable {
+	status (*write_bool)(void*, bool);
+	status (*write_signed)(void*, int64_t, uint8_t);
+	status (*write_unsigned)(void*, uint64_t, uint8_t);
+	status (*write_f32)(void*, float);
+	status (*write_f64)(void*, double);
+	status (*write_enum)(void*, std::string_view, int64_t, uint64_t, uint8_t, bool, bool);
+	status (*write_string)(void*, std::string_view);
+	status (*write_bytes)(void*, std::span<const std::byte>);
+	status (*write_optional)(void*, bool, void*, any_enc_cb_t);
+	status (*write_variant)(void*, size_t, bool, void*, any_enc_cb_t);
+	status (*write_fixed_array)(void*, size_t, void*, any_enc_idx_cb_t);
+	status (*write_tuple)(void*, size_t, void*, any_enc_idx_cb_t);
+	status (*write_sequence)(void*, size_t, void*, any_enc_cb_t);
+	status (*write_map)(void*, size_t, bool, void*, any_enc_cb_t, any_enc_cb_t);
+	status (*write_struct)(void*, std::string_view, std::span<const std::string_view>, void*, any_enc_idx_cb_t);
+	status (*write_any)(void*, bool, std::string_view, uint64_t, bool, void*, any_enc_cb_t);
+};
+
+struct any_decoder_vtable {
+	status (*read_bool)(void*, bool&);
+	status (*read_signed)(void*, int64_t&, uint8_t);
+	status (*read_unsigned)(void*, uint64_t&, uint8_t);
+	status (*read_f32)(void*, float&);
+	status (*read_f64)(void*, double&);
+	status (*read_enum)(void*, std::string&, bool&, int64_t&, uint64_t&, uint8_t, bool, bool);
+	status (*read_string)(void*, std::string&);
+	status (*read_bytes)(void*, std::vector<std::byte>&);
+	status (*read_optional)(void*, bool&, void*, any_dec_cb_t);
+	status (*read_variant)(void*, size_t, void*, any_dec_idx_cb_t);
+	status (*read_fixed_array)(void*, size_t, void*, any_dec_idx_cb_t);
+	status (*read_tuple)(void*, size_t, void*, any_dec_idx_cb_t);
+	status (*read_sequence)(void*, size_t, void*, any_dec_cb_t);
+	status (*read_map)(void*, bool, size_t, void*, any_dec_str_cb_t, any_dec_cb_t, any_dec_cb_t);
+	status (*read_struct)(void*, std::span<const std::string_view>, std::span<const bool>, void*, any_dec_idx_cb_t);
+	status (*read_any)(void*, void*, any_dec_factory_cb_t);
+};
+
+template<typename T>
+consteval auto struct_field_names() {
+	constexpr size_t N = field_count<T>();
+	std::array<std::string_view, N> out{};
+	for_each_field_type<T>([&](auto info) {
+		out[info.index] = info.name;
+	});
+	return out;
+}
+
+template<typename T>
+consteval auto struct_field_optional_flags() {
+	constexpr size_t N = field_count<T>();
+	std::array<bool, N> out{};
+	for_each_field_type<T>([&](auto info) {
+		using FT = typename decltype(info)::type;
+		out[info.index] = info.is_omittable || is_optional<FT>::value;
+	});
+	return out;
+}
+
+}
+
+class any_encoder {
+public:
+	template<typename Enc>
+	requires (!std::same_as<std::remove_cvref_t<Enc>, any_encoder>)
+	explicit any_encoder(Enc& enc) noexcept : ctx_(&enc), vt_(vtable_for<Enc>()) {}
+
+	[[nodiscard]] status write_bool(bool v) { return vt_->write_bool(ctx_, v); }
+
+	template<std::integral T>
+	[[nodiscard]] status write_int(T v) {
+		if constexpr (std::is_signed_v<T>)
+			return vt_->write_signed(ctx_, static_cast<int64_t>(v), static_cast<uint8_t>(sizeof(T)));
+		else
+			return vt_->write_unsigned(ctx_, static_cast<uint64_t>(v), static_cast<uint8_t>(sizeof(T)));
+	}
+
+	template<std::floating_point T>
+	[[nodiscard]] status write_float(T v) {
+		if constexpr (sizeof(T) == 4)
+			return vt_->write_f32(ctx_, static_cast<float>(v));
+		else
+			return vt_->write_f64(ctx_, static_cast<double>(v));
+	}
+
+	template<Enum E>
+	[[nodiscard]] status write_enum(E v) {
+		using U = std::underlying_type_t<E>;
+		std::string name;
+		if constexpr (BitFlags<E>)
+			name = enum_flags_name(v);
+		else
+			name = std::string(enum_name(v));
+		constexpr bool is_bool = std::is_same_v<U, bool>;
+		constexpr bool is_signed = !is_bool && std::is_signed_v<U>;
+		int64_t sv = is_signed ? static_cast<int64_t>(std::to_underlying(v)) : 0;
+		uint64_t uv = is_signed ? 0 : static_cast<uint64_t>(std::to_underlying(v));
+		return vt_->write_enum(ctx_, name, sv, uv, static_cast<uint8_t>(sizeof(U)), is_signed, is_bool);
+	}
+
+	[[nodiscard]] status write_string(std::string_view sv) { return vt_->write_string(ctx_, sv); }
+
+	[[nodiscard]] status write_bytes(const std::vector<std::byte>& v) { return vt_->write_bytes(ctx_, v); }
+	[[nodiscard]] status write_bytes(std::span<const std::byte> v) { return vt_->write_bytes(ctx_, v); }
+
+	template<typename T>
+	[[nodiscard]] status write_optional(const std::optional<T>& opt) {
+		return vt_->write_optional(ctx_, opt.has_value(), const_cast<std::optional<T>*>(&opt),
+			[](void* p, any_encoder& e) -> status {
+				return serialize(e, **static_cast<const std::optional<T>*>(p));
+			});
+	}
+
+	template<typename... Ts>
+	[[nodiscard]] status write_variant(const std::variant<Ts...>& var) {
+		return vt_->write_variant(ctx_, var.index(), var.valueless_by_exception(), const_cast<std::variant<Ts...>*>(&var),
+			[](void* p, any_encoder& e) -> status {
+				return std::visit([&](const auto& alt) { return serialize(e, alt); }, *static_cast<const std::variant<Ts...>*>(p));
+			});
+	}
+
+	template<typename T, size_t N>
+	[[nodiscard]] status write_fixed_array(const std::array<T, N>& arr) {
+		return vt_->write_fixed_array(ctx_, N, const_cast<std::array<T, N>*>(&arr),
+			[](void* p, size_t i, any_encoder& e) -> status {
+				return serialize(e, (*static_cast<const std::array<T, N>*>(p))[i]);
+			});
+	}
+
+	template<typename Tuple>
+	[[nodiscard]] status write_tuple(const Tuple& t) {
+		return vt_->write_tuple(ctx_, std::tuple_size_v<Tuple>, const_cast<Tuple*>(&t),
+			[](void* p, size_t i, any_encoder& e) -> status {
+				status res;
+				detail::dispatch_index<std::tuple_size_v<Tuple>>(i, [&](auto I) {
+					res = serialize(e, std::get<I.value>(*static_cast<const Tuple*>(p)));
+				});
+				return res;
+			});
+	}
+
+	template<typename Seq>
+	[[nodiscard]] status write_sequence(const Seq& seq) {
+		auto it = std::ranges::begin(seq);
+		auto cb = [&](any_encoder& e) -> status {
+			status r = serialize(e, *it);
+			++it;
+			return r;
+		};
+		return vt_->write_sequence(ctx_, std::ranges::size(seq), &cb,
+			[](void* p, any_encoder& e) -> status { return (*static_cast<decltype(cb)*>(p))(e); });
+	}
+
+	template<typename Map>
+	[[nodiscard]] status write_map(const Map& m) {
+		using K = typename Map::key_type;
+		auto it = std::ranges::begin(m);
+		struct map_iter {
+			decltype(it) cur;
+		} st{ it };
+		return vt_->write_map(ctx_, std::ranges::size(m), detail::StringLike<K>, &st,
+			[](void* p, any_encoder& e) -> status {
+				auto& s = *static_cast<map_iter*>(p);
+				return serialize(e, s.cur->first);
+			},
+			[](void* p, any_encoder& e) -> status {
+				auto& s = *static_cast<map_iter*>(p);
+				status r = serialize(e, s.cur->second);
+				++s.cur;
+				return r;
+			});
+	}
+
+	template<typename T>
+	[[nodiscard]] status write_struct(const T& obj) {
+		static constexpr auto names = detail::struct_field_names<T>();
+		return vt_->write_struct(ctx_, type_name_of<T>(), names, const_cast<T*>(&obj),
+			[](void* p, size_t idx, any_encoder& e) -> status {
+				status res;
+				for_each_field(*static_cast<const T*>(p), [&](auto info, const auto& field) {
+					if (info.index == idx) res = serialize(e, field);
+				});
+				return res;
+			});
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_any(bool has, std::string_view type_name, uint64_t type_hash, bool can_encode, Fn&& fn) {
+		return vt_->write_any(ctx_, has, type_name, type_hash, can_encode, &fn,
+			[](void* p, any_encoder& e) -> status { return (*static_cast<std::remove_reference_t<Fn>*>(p))(e); });
+	}
+
+private:
+	template<typename Enc>
+	static const detail::any_encoder_vtable* vtable_for() noexcept {
+		static constexpr detail::any_encoder_vtable vt{
+			.write_bool = [](void* c, bool v) { return static_cast<Enc*>(c)->write_bool(v); },
+			.write_signed = [](void* c, int64_t v, uint8_t w) -> status {
+				auto& e = *static_cast<Enc*>(c);
+				switch (w) {
+				case 1: return e.write_int(static_cast<int8_t>(v));
+				case 2: return e.write_int(static_cast<int16_t>(v));
+				case 4: return e.write_int(static_cast<int32_t>(v));
+				default: return e.write_int(v);
+				}
+			},
+			.write_unsigned = [](void* c, uint64_t v, uint8_t w) -> status {
+				auto& e = *static_cast<Enc*>(c);
+				switch (w) {
+				case 1: return e.write_int(static_cast<uint8_t>(v));
+				case 2: return e.write_int(static_cast<uint16_t>(v));
+				case 4: return e.write_int(static_cast<uint32_t>(v));
+				default: return e.write_int(v);
+				}
+			},
+			.write_f32 = [](void* c, float v) { return static_cast<Enc*>(c)->write_float(v); },
+			.write_f64 = [](void* c, double v) { return static_cast<Enc*>(c)->write_float(v); },
+			.write_enum = [](void* c, std::string_view name, int64_t sv, uint64_t uv, uint8_t w, bool is_signed, bool is_bool) {
+				return static_cast<Enc*>(c)->write_enum_dyn(name, sv, uv, w, is_signed, is_bool);
+			},
+			.write_string = [](void* c, std::string_view sv) { return static_cast<Enc*>(c)->write_string(sv); },
+			.write_bytes = [](void* c, std::span<const std::byte> v) { return static_cast<Enc*>(c)->write_bytes_dyn(v); },
+			.write_optional = [](void* c, bool has, void* p, detail::any_enc_cb_t cb) {
+				return static_cast<Enc*>(c)->write_optional_dyn(has, [&](any_encoder& sub) { return cb(p, sub); });
+			},
+			.write_variant = [](void* c, size_t idx, bool valueless, void* p, detail::any_enc_cb_t cb) {
+				return static_cast<Enc*>(c)->write_variant_dyn(idx, valueless, [&](any_encoder& sub) { return cb(p, sub); });
+			},
+			.write_fixed_array = [](void* c, size_t n, void* p, detail::any_enc_idx_cb_t cb) {
+				return static_cast<Enc*>(c)->write_fixed_array_dyn(n, [&](size_t i, any_encoder& sub) { return cb(p, i, sub); });
+			},
+			.write_tuple = [](void* c, size_t n, void* p, detail::any_enc_idx_cb_t cb) {
+				return static_cast<Enc*>(c)->write_tuple_dyn(n, [&](size_t i, any_encoder& sub) { return cb(p, i, sub); });
+			},
+			.write_sequence = [](void* c, size_t n, void* p, detail::any_enc_cb_t cb) {
+				return static_cast<Enc*>(c)->write_sequence_dyn(n, [&](any_encoder& sub) { return cb(p, sub); });
+			},
+			.write_map = [](void* c, size_t n, bool sk, void* p, detail::any_enc_cb_t kcb, detail::any_enc_cb_t vcb) {
+				return static_cast<Enc*>(c)->write_map_dyn(n, sk,
+					[&](any_encoder& sub) { return kcb(p, sub); },
+					[&](any_encoder& sub) { return vcb(p, sub); });
+			},
+			.write_struct = [](void* c, std::string_view tname, std::span<const std::string_view> names, void* p, detail::any_enc_idx_cb_t cb) {
+				return static_cast<Enc*>(c)->write_struct_dyn(tname, names, [&](size_t i, any_encoder& sub) { return cb(p, i, sub); });
+			},
+			.write_any = [](void* c, bool has, std::string_view tname, uint64_t thash, bool can_enc, void* p, detail::any_enc_cb_t cb) {
+				return static_cast<Enc*>(c)->write_any(has, tname, thash, can_enc, [&](any_encoder& sub) { return cb(p, sub); });
+			},
+		};
+		return &vt;
+	}
+
+	void* ctx_ = nullptr;
+	const detail::any_encoder_vtable* vt_ = nullptr;
+};
+
+class any_decoder {
+public:
+	template<typename Dec>
+	requires (!std::same_as<std::remove_cvref_t<Dec>, any_decoder>)
+	explicit any_decoder(Dec& dec) noexcept : ctx_(&dec), vt_(vtable_for<Dec>()) {}
+
+	[[nodiscard]] status read_bool(bool& v) { return vt_->read_bool(ctx_, v); }
+
+	template<std::integral T>
+	[[nodiscard]] status read_int(T& v) {
+		if constexpr (std::is_signed_v<T>) {
+			int64_t tmp = 0;
+			if (auto r = vt_->read_signed(ctx_, tmp, static_cast<uint8_t>(sizeof(T))); !r) return r;
+			if (tmp < static_cast<int64_t>(std::numeric_limits<T>::min())
+				|| tmp > static_cast<int64_t>(std::numeric_limits<T>::max()))
+				return std::unexpected(errc::type_mismatch);
+			v = static_cast<T>(tmp);
+			return {};
+		}
+		else {
+			uint64_t tmp = 0;
+			if (auto r = vt_->read_unsigned(ctx_, tmp, static_cast<uint8_t>(sizeof(T))); !r) return r;
+			if (tmp > static_cast<uint64_t>(std::numeric_limits<T>::max()))
+				return std::unexpected(errc::type_mismatch);
+			v = static_cast<T>(tmp);
+			return {};
+		}
+	}
+
+	template<std::floating_point T>
+	[[nodiscard]] status read_float(T& v) {
+		if constexpr (sizeof(T) == 4) {
+			float f = 0;
+			if (auto r = vt_->read_f32(ctx_, f); !r) return r;
+			v = static_cast<T>(f);
+			return {};
+		}
+		else {
+			double d = 0;
+			if (auto r = vt_->read_f64(ctx_, d); !r) return r;
+			v = static_cast<T>(d);
+			return {};
+		}
+	}
+
+	template<Enum E>
+	[[nodiscard]] status read_enum(E& v) {
+		using U = std::underlying_type_t<E>;
+		constexpr bool is_bool = std::is_same_v<U, bool>;
+		constexpr bool is_signed = !is_bool && std::is_signed_v<U>;
+		std::string name;
+		bool got_name = false;
+		int64_t sv = 0;
+		uint64_t uv = 0;
+		if (auto r = vt_->read_enum(ctx_, name, got_name, sv, uv, static_cast<uint8_t>(sizeof(U)), is_signed, is_bool); !r)
+			return r;
+		if (got_name) {
+			if constexpr (BitFlags<E>) {
+				auto e = enum_flags_cast<E>(name);
+				if (!e) return std::unexpected(errc::invalid_format);
+				v = *e;
+				return {};
+			}
+			else {
+				auto e = enum_cast<E>(name);
+				if (!e) return std::unexpected(errc::invalid_format);
+				v = *e;
+				return {};
+			}
+		}
+		U raw = is_signed ? static_cast<U>(sv) : static_cast<U>(uv);
+		if constexpr (!std::is_scoped_enum_v<E>) {
+			auto e = enum_cast<E>(raw);
+			if (!e) return std::unexpected(errc::invalid_format);
+			v = *e;
+			return {};
+		}
+		v = static_cast<E>(raw);
+		return {};
+	}
+
+	[[nodiscard]] status read_string(std::string& s) { return vt_->read_string(ctx_, s); }
+	[[nodiscard]] status read_bytes(std::vector<std::byte>& v) { return vt_->read_bytes(ctx_, v); }
+
+	template<typename T>
+	[[nodiscard]] status read_optional(std::optional<T>& opt) {
+		bool has = false;
+		auto cb = [&](any_decoder& sub) -> status {
+			T val{};
+			if (auto r = deserialize(sub, val); !r) return r;
+			opt.emplace(std::move(val));
+			return {};
+		};
+		auto r = vt_->read_optional(ctx_, has, &cb,
+			[](void* p, any_decoder& d) -> status { return (*static_cast<decltype(cb)*>(p))(d); });
+		if (!r) return r;
+		if (!has) opt.reset();
+		return {};
+	}
+
+	template<typename... Ts>
+	[[nodiscard]] status read_variant(std::variant<Ts...>& var) {
+		auto cb = [&](size_t idx, any_decoder& sub) -> status {
+			status res;
+			detail::dispatch_index<sizeof...(Ts)>(idx, [&](auto I) {
+				using Alt = std::variant_alternative_t<I.value, std::variant<Ts...>>;
+				Alt val{};
+				res = deserialize(sub, val);
+				if (res) var.template emplace<I.value>(std::move(val));
+			});
+			return res;
+		};
+		return vt_->read_variant(ctx_, sizeof...(Ts), &cb,
+			[](void* p, size_t i, any_decoder& d) -> status { return (*static_cast<decltype(cb)*>(p))(i, d); });
+	}
+
+	template<typename T, size_t N>
+	[[nodiscard]] status read_fixed_array(std::array<T, N>& arr) {
+		return vt_->read_fixed_array(ctx_, N, &arr,
+			[](void* p, size_t i, any_decoder& d) -> status {
+				return deserialize(d, (*static_cast<std::array<T, N>*>(p))[i]);
+			});
+	}
+
+	template<typename Tuple>
+	[[nodiscard]] status read_tuple(Tuple& t) {
+		return vt_->read_tuple(ctx_, std::tuple_size_v<Tuple>, &t,
+			[](void* p, size_t i, any_decoder& d) -> status {
+				status res;
+				detail::dispatch_index<std::tuple_size_v<Tuple>>(i, [&](auto I) {
+					res = deserialize(d, std::get<I.value>(*static_cast<Tuple*>(p)));
+				});
+				return res;
+			});
+	}
+
+	template<typename Seq>
+	[[nodiscard]] status read_sequence(Seq& seq) {
+		using E = std::ranges::range_value_t<Seq>;
+		seq.clear();
+		auto cb = [&](any_decoder& sub) -> status {
+			E elem{};
+			if (auto r = deserialize(sub, elem); !r) return r;
+			seq.push_back(std::move(elem));
+			return {};
+		};
+		return vt_->read_sequence(ctx_, sizeof(E) > 0 ? sizeof(E) : 1, &cb,
+			[](void* p, any_decoder& d) -> status { return (*static_cast<decltype(cb)*>(p))(d); });
+	}
+
+	template<typename Set>
+	[[nodiscard]] status read_set(Set& s) {
+		using K = typename Set::key_type;
+		s.clear();
+		auto cb = [&](any_decoder& sub) -> status {
+			K elem{};
+			if (auto r = deserialize(sub, elem); !r) return r;
+			s.emplace(std::move(elem));
+			return {};
+		};
+		return vt_->read_sequence(ctx_, sizeof(K) + sizeof(void*) * 2, &cb,
+			[](void* p, any_decoder& d) -> status { return (*static_cast<decltype(cb)*>(p))(d); });
+	}
+
+	template<typename Map>
+	[[nodiscard]] status read_map(Map& m) {
+		using K = typename Map::key_type;
+		using V = typename Map::mapped_type;
+		m.clear();
+		struct map_state {
+			Map& map;
+			K pending_key{};
+		} st{ m };
+		return vt_->read_map(ctx_, detail::StringLike<K>, sizeof(K) + sizeof(V) + sizeof(void*) * 2, &st,
+			[](void* p, std::string_view key, any_decoder& d) -> status {
+				if constexpr (detail::StringLike<K>) {
+					V val{};
+					if (auto r = deserialize(d, val); !r) return r;
+					static_cast<map_state*>(p)->map.emplace(K(key), std::move(val));
+					return {};
+				}
+				else
+					return std::unexpected(errc::type_mismatch);
+			},
+			[](void* p, any_decoder& d) -> status {
+				auto& s = *static_cast<map_state*>(p);
+				s.pending_key = K{};
+				return deserialize(d, s.pending_key);
+			},
+			[](void* p, any_decoder& d) -> status {
+				auto& s = *static_cast<map_state*>(p);
+				V val{};
+				if (auto r = deserialize(d, val); !r) return r;
+				s.map.emplace(std::move(s.pending_key), std::move(val));
+				return {};
+			});
+	}
+
+	template<typename T>
+	[[nodiscard]] status read_struct(T& obj) {
+		static constexpr auto names = detail::struct_field_names<T>();
+		static constexpr auto opt_flags = detail::struct_field_optional_flags<T>();
+		return vt_->read_struct(ctx_, names, opt_flags, &obj,
+			[](void* p, size_t idx, any_decoder& d) -> status {
+				status res;
+				for_each_field(*static_cast<T*>(p), [&](auto info, auto& field) {
+					if (info.index == idx) res = deserialize(d, field);
+				});
+				return res;
+			});
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_any(Fn&& fn) {
+		return vt_->read_any(ctx_, &fn,
+			[](void* p, std::string_view tname, uint64_t thash, any_decoder& d) -> status {
+				return (*static_cast<std::remove_reference_t<Fn>*>(p))(tname, thash, d);
+			});
+	}
+
+private:
+	template<typename Dec>
+	static const detail::any_decoder_vtable* vtable_for() noexcept {
+		static constexpr detail::any_decoder_vtable vt{
+			.read_bool = [](void* c, bool& v) { return static_cast<Dec*>(c)->read_bool(v); },
+			.read_signed = [](void* c, int64_t& v, uint8_t w) -> status {
+				auto& d = *static_cast<Dec*>(c);
+				switch (w) {
+				case 1: { int8_t t = 0; auto r = d.read_int(t); v = t; return r; }
+				case 2: { int16_t t = 0; auto r = d.read_int(t); v = t; return r; }
+				case 4: { int32_t t = 0; auto r = d.read_int(t); v = t; return r; }
+				default: return d.read_int(v);
+				}
+			},
+			.read_unsigned = [](void* c, uint64_t& v, uint8_t w) -> status {
+				auto& d = *static_cast<Dec*>(c);
+				switch (w) {
+				case 1: { uint8_t t = 0; auto r = d.read_int(t); v = t; return r; }
+				case 2: { uint16_t t = 0; auto r = d.read_int(t); v = t; return r; }
+				case 4: { uint32_t t = 0; auto r = d.read_int(t); v = t; return r; }
+				default: return d.read_int(v);
+				}
+			},
+			.read_f32 = [](void* c, float& v) { return static_cast<Dec*>(c)->read_float(v); },
+			.read_f64 = [](void* c, double& v) { return static_cast<Dec*>(c)->read_float(v); },
+			.read_enum = [](void* c, std::string& name, bool& got_name, int64_t& sv, uint64_t& uv, uint8_t w, bool is_signed, bool is_bool) {
+				return static_cast<Dec*>(c)->read_enum_dyn(name, got_name, sv, uv, w, is_signed, is_bool);
+			},
+			.read_string = [](void* c, std::string& s) { return static_cast<Dec*>(c)->read_string(s); },
+			.read_bytes = [](void* c, std::vector<std::byte>& v) { return static_cast<Dec*>(c)->read_bytes(v); },
+			.read_optional = [](void* c, bool& has, void* p, detail::any_dec_cb_t cb) {
+				return static_cast<Dec*>(c)->read_optional_dyn(has, [&](any_decoder& sub) { return cb(p, sub); });
+			},
+			.read_variant = [](void* c, size_t n, void* p, detail::any_dec_idx_cb_t cb) {
+				return static_cast<Dec*>(c)->read_variant_dyn(n, [&](size_t i, any_decoder& sub) { return cb(p, i, sub); });
+			},
+			.read_fixed_array = [](void* c, size_t n, void* p, detail::any_dec_idx_cb_t cb) {
+				return static_cast<Dec*>(c)->read_fixed_array_dyn(n, [&](size_t i, any_decoder& sub) { return cb(p, i, sub); });
+			},
+			.read_tuple = [](void* c, size_t n, void* p, detail::any_dec_idx_cb_t cb) {
+				return static_cast<Dec*>(c)->read_tuple_dyn(n, [&](size_t i, any_decoder& sub) { return cb(p, i, sub); });
+			},
+			.read_sequence = [](void* c, size_t esz, void* p, detail::any_dec_cb_t cb) {
+				return static_cast<Dec*>(c)->read_sequence_dyn(esz, [&](any_decoder& sub) { return cb(p, sub); });
+			},
+			.read_map = [](void* c, bool sk, size_t esz, void* p, detail::any_dec_str_cb_t scb, detail::any_dec_cb_t kcb, detail::any_dec_cb_t vcb) {
+				return static_cast<Dec*>(c)->read_map_dyn(sk, esz,
+					[&](std::string_view k, any_decoder& sub) { return scb(p, k, sub); },
+					[&](any_decoder& sub) { return kcb(p, sub); },
+					[&](any_decoder& sub) { return vcb(p, sub); });
+			},
+			.read_struct = [](void* c, std::span<const std::string_view> names, std::span<const bool> opt_flags, void* p, detail::any_dec_idx_cb_t cb) {
+				return static_cast<Dec*>(c)->read_struct_dyn(names, opt_flags, [&](size_t i, any_decoder& sub) { return cb(p, i, sub); });
+			},
+			.read_any = [](void* c, void* p, detail::any_dec_factory_cb_t cb) {
+				return static_cast<Dec*>(c)->read_any([&](std::string_view tn, uint64_t th, any_decoder& sub) { return cb(p, tn, th, sub); });
+			},
+		};
+		return &vt;
+	}
+
+	void* ctx_ = nullptr;
+	const detail::any_decoder_vtable* vt_ = nullptr;
+};
+
 }

@@ -46,9 +46,7 @@ struct any_vtable {
 	void (*copy)(void* dst, const void* src) = nullptr;
 	bool (*equals)(const void* a, const void* b) = nullptr;
 	void* (*ptr)(void* storage) noexcept = nullptr;
-	ser::status (*encode_binary)(const void* obj, io::writer_ref& w) = nullptr;
-	ser::status (*encode_json)(const void* obj, io::writer_ref& w, ser::json_options opt) = nullptr;
-	ser::status (*encode_text)(const void* obj, io::writer_ref& w, ser::text_options opt) = nullptr;
+	ser::status (*encode)(const void* obj, ser::any_encoder& enc) = nullptr;
 };
 
 struct any_factory {
@@ -56,8 +54,7 @@ struct any_factory {
 	uint64_t type_hash = 0;
 	size_t sbo_size = 0;
 	const any_vtable* vtable = nullptr;
-	ser::status (*decode_binary)(void* storage, size_t sbo_size, io::reader_ref& r, size_t max_alloc, int max_depth) = nullptr;
-	ser::status (*decode_json)(void* storage, size_t sbo_size, io::reader_ref& r, ser::json_options opt) = nullptr;
+	ser::status (*decode)(void* storage, size_t sbo_size, ser::any_decoder& dec) = nullptr;
 };
 
 bool register_any_factory(const any_factory& factory);
@@ -138,30 +135,9 @@ const any_vtable* get_any_vtable() noexcept {
 			else
 				return *reinterpret_cast<T**>(s);
 		},
-		.encode_binary = []() -> ser::status (*)(const void*, io::writer_ref&) {
+		.encode = []() -> ser::status (*)(const void*, ser::any_encoder&) {
 			if constexpr (AnySerializable<T>) {
-				return [](const void* obj, io::writer_ref& w) {
-					ser::binary_encoder enc(w);
-					return ser::serialize(enc, *static_cast<const T*>(obj));
-				};
-			}
-			else
-				return nullptr;
-		}(),
-		.encode_json = []() -> ser::status (*)(const void*, io::writer_ref&, ser::json_options) {
-			if constexpr (AnySerializable<T>) {
-				return [](const void* obj, io::writer_ref& w, ser::json_options opt) {
-					ser::json_encoder enc(w, opt);
-					return ser::serialize(enc, *static_cast<const T*>(obj));
-				};
-			}
-			else
-				return nullptr;
-		}(),
-		.encode_text = []() -> ser::status (*)(const void*, io::writer_ref&, ser::text_options) {
-			if constexpr (AnySerializable<T>) {
-				return [](const void* obj, io::writer_ref& w, ser::text_options opt) {
-					ser::text_encoder enc(w, opt);
+				return [](const void* obj, ser::any_encoder& enc) {
 					return ser::serialize(enc, *static_cast<const T*>(obj));
 				};
 			}
@@ -181,18 +157,9 @@ struct any_registrar {
 				.type_hash = any_type_hash<T>(),
 				.sbo_size = SboSize,
 				.vtable = get_any_vtable<T, SboSize>(),
-				.decode_binary = [](void* storage, size_t, io::reader_ref& r, size_t max_alloc, int max_depth) -> ser::status {
-					ser::binary_decoder dec(r, max_alloc, max_depth);
+				.decode = [](void* storage, size_t, ser::any_decoder& dec) -> ser::status {
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
-					any_construct<T, SboSize>(storage, std::move(val));
-					return {};
-				},
-				.decode_json = [](void* storage, size_t, io::reader_ref& r, ser::json_options opt) -> ser::status {
-					ser::json_decoder dec(r, opt);
-					T val{};
-					if (auto res = ser::deserialize(dec, val); !res) return res;
-					if (auto res = dec.ensure_eof(); !res) return res;
 					any_construct<T, SboSize>(storage, std::move(val));
 					return {};
 				},
@@ -369,98 +336,40 @@ struct codec<basic_any<SboSize, Copyable>> {
 	using A = basic_any<SboSize, Copyable>;
 	static constexpr type_kind schema_kind = type_kind::any_;
 
-	template<io::ByteWriter W>
-	static status serialize(binary_encoder<W>& enc, const A& a) {
-		if (!a.has_value())
-			return enc.write_bool(false);
+	template<typename Enc>
+	static status serialize(Enc& enc, const A& a) {
 		const auto* vt = a.vtable();
-		if (!vt->encode_binary)
-			return std::unexpected(errc::unknown_type);
-		if (auto r = enc.write_bool(true); !r) return r;
-		if (auto r = enc.write_int(vt->type_hash); !r) return r;
-		io::buffer_writer tmp(64);
-		io::writer_ref ref(tmp);
-		if (auto r = vt->encode_binary(a.raw_ptr(), ref); !r) return r;
-		return enc.write_bytes(tmp.data());
+		return enc.write_any(
+			a.has_value(),
+			vt ? vt->type_name : std::string_view{},
+			vt ? vt->type_hash : 0,
+			vt && vt->encode != nullptr,
+			[&](any_encoder& sub) -> status {
+				return vt->encode(a.raw_ptr(), sub);
+			});
 	}
 
-	template<io::ByteReader R>
-	static status deserialize(binary_decoder<R>& dec, A& a) {
+	template<typename Dec>
+	static status deserialize(Dec& dec, A& a) {
 		a.reset();
-		bool has = false;
-		if (auto r = dec.read_bool(has); !r) return r;
-		if (!has) return {};
-		uint64_t hash = 0;
-		if (auto r = dec.read_int(hash); !r) return r;
-		std::vector<std::byte> payload;
-		if (auto r = dec.read_bytes(payload); !r) return r;
-		auto f = spaceless::detail::find_any_factory(hash, SboSize);
-		if (!f || !f->decode_binary)
-			return std::unexpected(errc::unknown_type);
-		if constexpr (Copyable)
-			if (!f->vtable || !f->vtable->copy)
+		auto r = dec.read_any([&](std::string_view type_name, uint64_t type_hash, any_decoder& sub) -> status {
+			auto f = !type_name.empty()
+				? spaceless::detail::find_any_factory(type_name, SboSize)
+				: spaceless::detail::find_any_factory(type_hash, SboSize);
+			if (!f || !f->decode)
 				return std::unexpected(errc::unknown_type);
-		io::span_reader sr(payload);
-		io::reader_ref ref(sr);
-		if (auto r = f->decode_binary(a.raw_storage(), SboSize, ref, dec.remaining_alloc(), dec.remaining_depth()); !r) return r;
-		if (sr.remaining() != 0) {
-			f->vtable->destroy(a.raw_storage());
-			return std::unexpected(errc::invalid_format);
+			if constexpr (Copyable)
+				if (!f->vtable || !f->vtable->copy)
+					return std::unexpected(errc::unknown_type);
+			if (auto dr = f->decode(a.raw_storage(), SboSize, sub); !dr) return dr;
+			a.adopt(f->vtable);
+			return {};
+		});
+		if (!r) {
+			a.reset();
+			return r;
 		}
-		a.adopt(f->vtable);
 		return {};
-	}
-
-	template<io::ByteWriter W>
-	static status serialize(json_encoder<W>& enc, const A& a) {
-		if (!a.has_value())
-			return enc.write_raw("null");
-		const auto* vt = a.vtable();
-		if (!vt->encode_json)
-			return std::unexpected(errc::unknown_type);
-		if (auto r = enc.write_raw("{\"$type\":"); !r) return r;
-		if (auto r = enc.write_string(vt->type_name); !r) return r;
-		if (auto r = enc.write_raw(",\"$value\":"); !r) return r;
-		io::string_writer tmp(64);
-		io::writer_ref ref(tmp);
-		if (auto r = vt->encode_json(a.raw_ptr(), ref, enc.options()); !r) return r;
-		if (auto r = enc.write_raw(tmp.str()); !r) return r;
-		return enc.write_char('}');
-	}
-
-	template<io::ByteReader R>
-	static status deserialize(json_decoder<R>& dec, A& a) {
-		a.reset();
-		std::optional<std::pair<std::string, std::string>> env;
-		if (auto r = dec.read_any_envelope(env); !r) return r;
-		if (!env) return {};
-		auto f = spaceless::detail::find_any_factory(env->first, SboSize);
-		if (!f || !f->decode_json)
-			return std::unexpected(errc::unknown_type);
-		if constexpr (Copyable)
-			if (!f->vtable || !f->vtable->copy)
-				return std::unexpected(errc::unknown_type);
-		io::span_reader sr(env->second);
-		io::reader_ref ref(sr);
-		if (auto r = f->decode_json(a.raw_storage(), SboSize, ref, dec.options()); !r) return r;
-		a.adopt(f->vtable);
-		return {};
-	}
-
-	template<io::ByteWriter W>
-	static status serialize(text_encoder<W>& enc, const A& a) {
-		if (!a.has_value())
-			return enc.write_raw("<empty>");
-		const auto* vt = a.vtable();
-		if (!vt->encode_text) {
-			if (auto r = enc.write_raw("<"); !r) return r;
-			if (auto r = enc.write_raw(vt->type_name); !r) return r;
-			return enc.write_raw(">");
-		}
-		io::string_writer tmp(64);
-		io::writer_ref ref(tmp);
-		if (auto r = vt->encode_text(a.raw_ptr(), ref, enc.options()); !r) return r;
-		return enc.write_raw(tmp.str());
 	}
 };
 
@@ -471,16 +380,11 @@ template<size_t SboSize, bool Copyable>
 struct std::formatter<spaceless::basic_any<SboSize, Copyable>> : spaceless::ser::detail::pretty_formatter_base {
 	template<class FmtContext>
 	auto format(const spaceless::basic_any<SboSize, Copyable>& a, FmtContext& ctx) const {
-		if (!a.has_value())
-			return std::format_to(ctx.out(), "<empty>");
-		const auto* vt = a.vtable();
-		if (!vt->encode_text)
-			return std::format_to(ctx.out(), "<{}>", vt->type_name);
 		spaceless::ser::text_options opt{};
 		opt.pretty = pretty;
 		spaceless::ser::detail::out_iter_writer w(ctx.out());
-		spaceless::io::writer_ref ref(w);
-		(void)vt->encode_text(a.raw_ptr(), ref, opt);
+		spaceless::ser::text_encoder enc(w, opt);
+		(void)spaceless::ser::serialize(enc, a);
 		return std::move(w).out();
 	}
 };

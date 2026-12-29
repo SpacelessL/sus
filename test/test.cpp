@@ -542,6 +542,23 @@ struct [[=ut::tag("ser")]] serialize_tests : ut::suite<serialize_tests> {
 		auto ua_bin = ser::to_binary(ua).value();
 		ASSERT(ser::from_binary<unique_any>(ua_bin).value().as<MoveOnlyWire>().x == 88);
 		ASSERT(!ser::from_binary<spaceless::any>(ua_bin).has_value());
+
+		spaceless::any rich_any = ri;
+		ASSERT(ser::from_binary<spaceless::any>(ser::to_binary(rich_any).value()).value().as<RichItem>() == ri);
+		ASSERT(ser::from_json<spaceless::any>(ser::to_json(rich_any).value()).value().as<RichItem>() == ri);
+		ASSERT(ser::from_json<spaceless::any>(ser::to_json(rich_any, { .pretty = true }).value()).value().as<RichItem>() == ri);
+		ASSERT(ser::to_text(rich_any) == ser::to_text(ri));
+
+		using IntMap = std::map<int, std::string>;
+		IntMap imap = { { 1, "one" }, { 2, "two" } };
+		spaceless::any map_any = imap;
+		ASSERT(ser::from_binary<spaceless::any>(ser::to_binary(map_any).value()).value().as<IntMap>() == imap);
+		ASSERT(ser::from_json<spaceless::any>(ser::to_json(map_any).value()).value().as<IntMap>() == imap);
+
+		spaceless::any nested_any;
+		nested_any.emplace<spaceless::any>(ns_alpha::State{ 42 });
+		ASSERT(ser::from_binary<spaceless::any>(ser::to_binary(nested_any).value()).value().as<spaceless::any>().as<ns_alpha::State>() == ns_alpha::State{ 42 });
+		ASSERT(ser::from_json<spaceless::any>(ser::to_json(nested_any).value()).value().as<spaceless::any>().as<ns_alpha::State>() == ns_alpha::State{ 42 });
 	}
 
 	void test_cli_roundtrip() {

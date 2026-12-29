@@ -247,6 +247,147 @@ public:
 		return write_char('}');
 	}
 
+	[[nodiscard]] status write_bytes_dyn(std::span<const std::byte> v) {
+		if (auto r = write_char('['); !r) return r;
+		for (size_t i = 0; i < v.size(); ++i) {
+			if (i > 0) if (auto r = write_char(','); !r) return r;
+			if (auto r = write_int(static_cast<uint8_t>(v[i])); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	[[nodiscard]] status write_enum_dyn(std::string_view name, int64_t sv, uint64_t uv, uint8_t, bool is_signed, bool) {
+		if (!name.empty()) return write_string(name);
+		return is_signed ? write_int(sv) : write_int(uv);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_optional_dyn(bool has, Fn&& write_val) {
+		if (!has) return write_raw("null");
+		any_encoder sub(*this);
+		return write_val(sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_variant_dyn(size_t idx, bool valueless, Fn&& write_val) {
+		if (valueless) return fail(errc::invalid_format, "valueless variant");
+		if (auto r = write_raw("{\"index\":"); !r) return r;
+		if (opt_.pretty) if (auto r = write_char(' '); !r) return r;
+		if (auto r = write_int(idx); !r) return r;
+		if (auto r = write_raw(",\"value\":"); !r) return r;
+		if (opt_.pretty) if (auto r = write_char(' '); !r) return r;
+		any_encoder sub(*this);
+		if (auto r = write_val(sub); !r) return r;
+		return write_char('}');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_fixed_array_dyn(size_t count, Fn&& write_elem) {
+		if (auto r = write_char('['); !r) return r;
+		if (count > 0) {
+			++depth_;
+			any_encoder sub(*this);
+			for (size_t i = 0; i < count; ++i) {
+				if (i > 0) if (auto r = write_char(','); !r) return r;
+				if (auto r = write_newline_indent(); !r) return r;
+				if (auto r = write_elem(i, sub); !r) return r;
+			}
+			--depth_;
+			if (auto r = write_newline_indent(); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_tuple_dyn(size_t count, Fn&& write_elem) {
+		if (auto r = write_char('['); !r) return r;
+		any_encoder sub(*this);
+		for (size_t i = 0; i < count; ++i) {
+			if (i > 0) if (auto r = write_raw(opt_.pretty ? ", " : ","); !r) return r;
+			if (auto r = write_elem(i, sub); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_sequence_dyn(size_t count, Fn&& write_next) {
+		if (auto r = write_char('['); !r) return r;
+		if (count > 0) {
+			++depth_;
+			any_encoder sub(*this);
+			for (size_t i = 0; i < count; ++i) {
+				if (i > 0) if (auto r = write_char(','); !r) return r;
+				if (auto r = write_newline_indent(); !r) return r;
+				if (auto r = write_next(sub); !r) return r;
+			}
+			--depth_;
+			if (auto r = write_newline_indent(); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	template<typename KFn, typename VFn>
+	[[nodiscard]] status write_map_dyn(size_t count, bool string_keys, KFn&& write_key, VFn&& write_val) {
+		any_encoder sub(*this);
+		if (string_keys) {
+			if (auto r = write_char('{'); !r) return r;
+			if (count > 0) {
+				++depth_;
+				for (size_t i = 0; i < count; ++i) {
+					if (i > 0) if (auto r = write_char(','); !r) return r;
+					if (auto r = write_newline_indent(); !r) return r;
+					if (auto r = write_key(sub); !r) return r;
+					if (auto r = write_raw(opt_.pretty ? ": " : ":"); !r) return r;
+					if (auto r = write_val(sub); !r) return r;
+				}
+				--depth_;
+				if (auto r = write_newline_indent(); !r) return r;
+			}
+			return write_char('}');
+		}
+		if (auto r = write_char('['); !r) return r;
+		for (size_t i = 0; i < count; ++i) {
+			if (i > 0) if (auto r = write_char(','); !r) return r;
+			if (auto r = write_char('['); !r) return r;
+			if (auto r = write_key(sub); !r) return r;
+			if (auto r = write_char(','); !r) return r;
+			if (auto r = write_val(sub); !r) return r;
+			if (auto r = write_char(']'); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_struct_dyn(std::string_view, std::span<const std::string_view> names, Fn&& write_field) {
+		if (auto r = write_char('{'); !r) return r;
+		if (!names.empty()) {
+			++depth_;
+			any_encoder sub(*this);
+			for (size_t i = 0; i < names.size(); ++i) {
+				if (i > 0) if (auto r = write_char(','); !r) return r;
+				if (auto r = write_newline_indent(); !r) return r;
+				if (auto r = write_string(names[i]); !r) return r;
+				if (auto r = write_raw(opt_.pretty ? ": " : ":"); !r) return r;
+				if (auto r = write_field(i, sub); !r) return r;
+			}
+			--depth_;
+			if (auto r = write_newline_indent(); !r) return r;
+		}
+		return write_char('}');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_any(bool has, std::string_view type_name, uint64_t, bool can_encode, Fn&& write_val) {
+		if (!has) return write_raw("null");
+		if (!can_encode) return fail(errc::unknown_type, "type inside any is not serializable");
+		if (auto r = write_raw("{\"$type\":"); !r) return r;
+		if (auto r = write_string(type_name); !r) return r;
+		if (auto r = write_raw(",\"$value\":"); !r) return r;
+		any_encoder sub(*this);
+		if (auto r = write_val(sub); !r) return r;
+		return write_char('}');
+	}
+
 	[[nodiscard]] const json_options& options() const noexcept { return opt_; }
 
 	[[nodiscard]] error last_error(errc code) const {
@@ -607,7 +748,197 @@ public:
 		return {};
 	}
 
-	[[nodiscard]] status read_any_envelope(std::optional<std::pair<std::string, std::string>>& out) {
+	[[nodiscard]] status read_enum_dyn(std::string& name, bool& got_name, int64_t& sv, uint64_t& uv, uint8_t, bool is_signed, bool) {
+		if (auto r = skip_ws(); !r) return r;
+		auto c = peek_char();
+		if (!c) return std::unexpected(c.error());
+		if (*c == '"') {
+			got_name = true;
+			return read_string(name);
+		}
+		got_name = false;
+		return is_signed ? read_int(sv) : read_int(uv);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_optional_dyn(bool& has, Fn&& read_val) {
+		if (auto r = skip_ws(); !r) return r;
+		auto c = peek_char();
+		if (!c) return std::unexpected(c.error());
+		if (*c == 'n') {
+			if (auto r = expect_literal("null"); !r) return r;
+			has = false;
+			return {};
+		}
+		has = true;
+		any_decoder sub(*this);
+		return read_val(sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_variant_dyn(size_t count, Fn&& read_alt) {
+		std::optional<size_t> idx;
+		bool got_value = false;
+		std::optional<std::string> deferred_value;
+		auto r = read_object_members([&](const std::string& key) -> status {
+			if (key == "index") {
+				if (idx) return fail(errc::invalid_format, "duplicate variant index");
+				size_t i = 0;
+				if (auto r2 = read_int(i); !r2) return r2;
+				if (i >= count) return fail(errc::invalid_format, "variant index out of range");
+				idx = i;
+				return {};
+			}
+			if (key == "value") {
+				if (got_value || deferred_value)
+					return fail(errc::invalid_format, "duplicate variant value");
+				if (idx) {
+					any_decoder sub(*this);
+					if (auto r2 = read_alt(*idx, sub); !r2) return r2;
+					got_value = true;
+				}
+				else {
+					std::string raw;
+					if (auto r2 = capture_value(raw); !r2) return r2;
+					deferred_value = std::move(raw);
+				}
+				return {};
+			}
+			return skip_value();
+		});
+		if (!r) return r;
+		if (!idx) return fail(errc::missing_field, "incomplete variant object");
+		if (!got_value && deferred_value) {
+			io::span_reader sr(*deferred_value);
+			json_options sub_opt = opt_;
+			sub_opt.max_depth = opt_.max_depth > depth_ ? opt_.max_depth - depth_ : 0;
+			json_decoder<io::span_reader> inner(sr, sub_opt);
+			any_decoder sub(inner);
+			if (auto r2 = read_alt(*idx, sub); !r2)
+				return fail(r2.error(), inner.last_error(r2.error()).message);
+			if (auto e = inner.ensure_eof(); !e) return fail(e.error(), "trailing data in variant value");
+			got_value = true;
+		}
+		if (!got_value) return fail(errc::missing_field, "incomplete variant object");
+		return {};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_fixed_array_dyn(size_t count, Fn&& read_elem) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		if (auto r = skip_ws(); !r) return r;
+		if (auto r = expect_char('['); !r) return r;
+		any_decoder sub(*this);
+		for (size_t i = 0; i < count; ++i) {
+			if (i > 0) {
+				if (auto r = skip_ws(); !r) return r;
+				if (auto r = expect_char(','); !r) return r;
+			}
+			if (auto r = read_elem(i, sub); !r) return r;
+		}
+		if (auto r = skip_ws(); !r) return r;
+		return expect_char(']');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_tuple_dyn(size_t count, Fn&& read_elem) {
+		return read_fixed_array_dyn(count, std::forward<Fn>(read_elem));
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_sequence_dyn(size_t, Fn&& push_elem) {
+		any_decoder sub(*this);
+		return read_array([&] -> status { return push_elem(sub); });
+	}
+
+	template<typename SFn, typename KFn, typename VFn>
+	[[nodiscard]] status read_map_dyn(bool string_keys, size_t, SFn&& read_str_entry, KFn&& read_key, VFn&& read_val) {
+		any_decoder sub(*this);
+		if (string_keys)
+			return read_object_members([&](const std::string& key) -> status { return read_str_entry(key, sub); });
+		return read_array([&] -> status {
+			if (auto r = enter_depth(); !r) return r;
+			SCOPE_EXIT([&] { --depth_; });
+			if (auto r = skip_ws(); !r) return r;
+			if (auto r = expect_char('['); !r) return r;
+			if (auto r = read_key(sub); !r) return r;
+			if (auto r = skip_ws(); !r) return r;
+			if (auto r = expect_char(','); !r) return r;
+			if (auto r = read_val(sub); !r) return r;
+			if (auto r = skip_ws(); !r) return r;
+			return expect_char(']');
+		});
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_struct_dyn(std::span<const std::string_view> names, std::span<const bool> opt_flags, Fn&& read_field) {
+		std::vector<bool> seen(names.size(), false);
+		any_decoder sub(*this);
+		auto r = read_object_members([&](const std::string& key) -> status {
+			for (size_t i = 0; i < names.size(); ++i) {
+				if (names[i] == key) {
+					seen[i] = true;
+					return read_field(i, sub);
+				}
+			}
+			if (!opt_.ignore_unknown_fields)
+				return fail(errc::unknown_field, "unknown field: " + key);
+			return skip_value();
+		});
+		if (!r) return r;
+		if (!opt_.allow_missing_fields) {
+			for (size_t i = 0; i < names.size(); ++i)
+				if (!seen[i] && !opt_flags[i])
+					return fail(errc::missing_field, "missing field: " + std::string(names[i]));
+		}
+		return {};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_any(Fn&& on_any) {
+		std::optional<std::pair<std::string, std::string>> env;
+		if (auto r = read_any_envelope(env); !r) return r;
+		if (!env) return {};
+		io::span_reader sr(env->second);
+		json_options sub_opt = opt_;
+		sub_opt.max_depth = opt_.max_depth > depth_ ? opt_.max_depth - depth_ : 0;
+		json_decoder<io::span_reader> inner(sr, sub_opt);
+		any_decoder sub(inner);
+		if (auto r = on_any(env->first, 0, sub); !r)
+			return fail(r.error(), inner.last_error(r.error()).message);
+		if (auto e = inner.ensure_eof(); !e)
+			return fail(e.error(), "trailing data in any value");
+		return {};
+	}
+
+	[[nodiscard]] status ensure_eof() {
+		if (auto r = skip_ws(); !r) return r;
+		auto c = peek_char();
+		if (!c) {
+			if (c.error() == errc::eof) return {};
+			return std::unexpected(c.error());
+		}
+		return fail(errc::invalid_format, "trailing characters after JSON value");
+	}
+
+	[[nodiscard]] const json_options& options() const noexcept { return opt_; }
+
+	[[nodiscard]] error last_error(errc code) const {
+		return { code, static_cast<size_t>(pos_), error_msg_ };
+	}
+
+	template<size_t I, typename... Ts>
+	status read_variant_alt(std::variant<Ts...>& var) {
+		using Alt = std::variant_alternative_t<I, std::variant<Ts...>>;
+		Alt val{};
+		if (auto r = deserialize(*this, val); !r) return r;
+		var.template emplace<I>(std::move(val));
+		return {};
+	}
+
+private:
+	status read_any_envelope(std::optional<std::pair<std::string, std::string>>& out) {
 		if (auto r = skip_ws(); !r) return r;
 		auto c = peek_char();
 		if (!c) return std::unexpected(c.error());
@@ -641,32 +972,6 @@ public:
 		return {};
 	}
 
-	[[nodiscard]] status ensure_eof() {
-		if (auto r = skip_ws(); !r) return r;
-		auto c = peek_char();
-		if (!c) {
-			if (c.error() == errc::eof) return {};
-			return std::unexpected(c.error());
-		}
-		return fail(errc::invalid_format, "trailing characters after JSON value");
-	}
-
-	[[nodiscard]] const json_options& options() const noexcept { return opt_; }
-
-	[[nodiscard]] error last_error(errc code) const {
-		return { code, static_cast<size_t>(pos_), error_msg_ };
-	}
-
-	template<size_t I, typename... Ts>
-	status read_variant_alt(std::variant<Ts...>& var) {
-		using Alt = std::variant_alternative_t<I, std::variant<Ts...>>;
-		Alt val{};
-		if (auto r = deserialize(*this, val); !r) return r;
-		var.template emplace<I>(std::move(val));
-		return {};
-	}
-
-private:
 	status enter_depth() {
 		if (++depth_ > opt_.max_depth) {
 			--depth_;

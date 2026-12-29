@@ -298,6 +298,136 @@ public:
 		}
 	}
 
+	[[nodiscard]] status write_bytes_dyn(std::span<const std::byte> v) {
+		if (auto r = write_raw("bytes["); !r) return r;
+		static constexpr char kHex[] = "0123456789abcdef";
+		for (size_t i = 0; i < v.size(); ++i) {
+			if (i > 0) if (auto r = write_char(' '); !r) return r;
+			uint8_t b = static_cast<uint8_t>(v[i]);
+			char pair[2] = { kHex[b >> 4], kHex[b & 0x0F] };
+			if (auto r = write_raw({ pair, 2 }); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	[[nodiscard]] status write_enum_dyn(std::string_view name, int64_t sv, uint64_t uv, uint8_t, bool is_signed, bool) {
+		if (!name.empty()) return write_raw(name);
+		return is_signed ? write_int(sv) : write_int(uv);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_optional_dyn(bool has, Fn&& write_val) {
+		if (!has) return write_raw("nullopt");
+		any_encoder sub(*this);
+		return write_val(sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_variant_dyn(size_t, bool valueless, Fn&& write_val) {
+		if (valueless) return write_raw("<valueless>");
+		any_encoder sub(*this);
+		return write_val(sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_fixed_array_dyn(size_t count, Fn&& write_elem) {
+		if (auto r = write_char('['); !r) return r;
+		if (count > 0) {
+			++depth_;
+			any_encoder sub(*this);
+			for (size_t i = 0; i < count; ++i) {
+				if (i > 0) if (auto r = write_raw(opt_.pretty ? "," : ", "); !r) return r;
+				if (opt_.pretty) if (auto r = write_newline_indent(); !r) return r;
+				if (auto r = write_elem(i, sub); !r) return r;
+			}
+			--depth_;
+			if (opt_.pretty) if (auto r = write_newline_indent(); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_tuple_dyn(size_t count, Fn&& write_elem) {
+		if (auto r = write_char('('); !r) return r;
+		any_encoder sub(*this);
+		for (size_t i = 0; i < count; ++i) {
+			if (i > 0) if (auto r = write_raw(", "); !r) return r;
+			if (auto r = write_elem(i, sub); !r) return r;
+		}
+		return write_char(')');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_sequence_dyn(size_t count, Fn&& write_next) {
+		if (auto r = write_char('['); !r) return r;
+		if (count > 0) {
+			++depth_;
+			any_encoder sub(*this);
+			for (size_t i = 0; i < count; ++i) {
+				if (i > 0) if (auto r = write_raw(opt_.pretty ? "," : ", "); !r) return r;
+				if (opt_.pretty) if (auto r = write_newline_indent(); !r) return r;
+				if (auto r = write_next(sub); !r) return r;
+			}
+			--depth_;
+			if (opt_.pretty) if (auto r = write_newline_indent(); !r) return r;
+		}
+		return write_char(']');
+	}
+
+	template<typename KFn, typename VFn>
+	[[nodiscard]] status write_map_dyn(size_t count, bool, KFn&& write_key, VFn&& write_val) {
+		if (auto r = write_char('{'); !r) return r;
+		if (count > 0) {
+			++depth_;
+			any_encoder sub(*this);
+			for (size_t i = 0; i < count; ++i) {
+				if (i > 0) if (auto r = write_raw(opt_.pretty ? "," : ", "); !r) return r;
+				if (opt_.pretty) if (auto r = write_newline_indent(); !r) return r;
+				if (auto r = write_key(sub); !r) return r;
+				if (auto r = write_raw(": "); !r) return r;
+				if (auto r = write_val(sub); !r) return r;
+			}
+			--depth_;
+			if (opt_.pretty) if (auto r = write_newline_indent(); !r) return r;
+		}
+		return write_char('}');
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_struct_dyn(std::string_view type_name, std::span<const std::string_view> names, Fn&& write_field) {
+		if (opt_.show_type_names && !type_name.empty())
+			if (auto r = write_raw(type_name); !r) return r;
+		if (names.empty()) return write_raw("{}");
+		if (auto r = write_raw(opt_.pretty ? "{" : "{ "); !r) return r;
+		++depth_;
+		any_encoder sub(*this);
+		for (size_t i = 0; i < names.size(); ++i) {
+			if (i > 0) if (auto r = write_raw(opt_.pretty ? "," : ", "); !r) return r;
+			if (opt_.pretty) if (auto r = write_newline_indent(); !r) return r;
+			if (auto r = write_raw(names[i]); !r) return r;
+			if (auto r = write_raw(": "); !r) return r;
+			if (auto r = write_field(i, sub); !r) return r;
+		}
+		--depth_;
+		if (opt_.pretty) {
+			if (auto r = write_newline_indent(); !r) return r;
+			return write_char('}');
+		}
+		return write_raw(" }");
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_any(bool has, std::string_view type_name, uint64_t, bool can_encode, Fn&& write_val) {
+		if (!has) return write_raw("<empty>");
+		if (!can_encode) {
+			if (auto r = write_char('<'); !r) return r;
+			if (auto r = write_raw(type_name); !r) return r;
+			return write_char('>');
+		}
+		any_encoder sub(*this);
+		return write_val(sub);
+	}
+
 	[[nodiscard]] const text_options& options() const noexcept { return opt_; }
 
 private:

@@ -221,6 +221,99 @@ public:
 		}
 	}
 
+	[[nodiscard]] status write_bytes_dyn(std::span<const std::byte> v) {
+		if (auto r = write_varint(v.size()); !r) return r;
+		return write_raw(v);
+	}
+
+	[[nodiscard]] status write_enum_dyn(std::string_view, int64_t sv, uint64_t uv, uint8_t w, bool is_signed, bool is_bool) {
+		if (is_bool) return write_bool(uv != 0);
+		if (is_signed) {
+			switch (w) {
+			case 1: return write_int(static_cast<int8_t>(sv));
+			case 2: return write_int(static_cast<int16_t>(sv));
+			case 4: return write_int(static_cast<int32_t>(sv));
+			default: return write_int(sv);
+			}
+		}
+		switch (w) {
+		case 1: return write_int(static_cast<uint8_t>(uv));
+		case 2: return write_int(static_cast<uint16_t>(uv));
+		case 4: return write_int(static_cast<uint32_t>(uv));
+		default: return write_int(uv);
+		}
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_optional_dyn(bool has, Fn&& write_val) {
+		if (auto r = write_bool(has); !r) return r;
+		if (!has) return {};
+		any_encoder sub(*this);
+		return write_val(sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_variant_dyn(size_t idx, bool valueless, Fn&& write_val) {
+		if (valueless) return fail(errc::invalid_format, "valueless variant");
+		if (auto r = write_varint(idx); !r) return r;
+		any_encoder sub(*this);
+		return write_val(sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_fixed_array_dyn(size_t count, Fn&& write_elem) {
+		any_encoder sub(*this);
+		for (size_t i = 0; i < count; ++i)
+			if (auto r = write_elem(i, sub); !r) return r;
+		return {};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_tuple_dyn(size_t count, Fn&& write_elem) {
+		return write_fixed_array_dyn(count, std::forward<Fn>(write_elem));
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_sequence_dyn(size_t count, Fn&& write_next) {
+		if (auto r = write_varint(count); !r) return r;
+		any_encoder sub(*this);
+		for (size_t i = 0; i < count; ++i)
+			if (auto r = write_next(sub); !r) return r;
+		return {};
+	}
+
+	template<typename KFn, typename VFn>
+	[[nodiscard]] status write_map_dyn(size_t count, bool, KFn&& write_key, VFn&& write_val) {
+		if (auto r = write_varint(count); !r) return r;
+		any_encoder sub(*this);
+		for (size_t i = 0; i < count; ++i) {
+			if (auto r = write_key(sub); !r) return r;
+			if (auto r = write_val(sub); !r) return r;
+		}
+		return {};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_struct_dyn(std::string_view, std::span<const std::string_view> names, Fn&& write_field) {
+		any_encoder sub(*this);
+		for (size_t i = 0; i < names.size(); ++i)
+			if (auto r = write_field(i, sub); !r) return r;
+		return {};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status write_any(bool has, std::string_view, uint64_t type_hash, bool can_encode, Fn&& write_val) {
+		if (!has) return write_bool(false);
+		if (!can_encode) return fail(errc::unknown_type, "type inside any is not serializable");
+		if (auto r = write_bool(true); !r) return r;
+		if (auto r = write_int(type_hash); !r) return r;
+		io::buffer_writer tmp(64);
+		binary_encoder<io::buffer_writer> inner(tmp);
+		any_encoder sub(inner);
+		if (auto r = write_val(sub); !r) return r;
+		return write_bytes_dyn(tmp.data());
+	}
+
 	[[nodiscard]] uint64_t bytes_written() const noexcept { return written_; }
 	[[nodiscard]] error last_error(errc code) const {
 		return { code, static_cast<size_t>(written_), error_msg_ };
@@ -516,6 +609,118 @@ public:
 	[[nodiscard]] int remaining_depth() const noexcept { return max_depth_ > depth_ ? max_depth_ - depth_ : 0; }
 	[[nodiscard]] error last_error(errc code) const {
 		return { code, static_cast<size_t>(read_), error_msg_ };
+	}
+
+	[[nodiscard]] status read_enum_dyn(std::string&, bool& got_name, int64_t& sv, uint64_t& uv, uint8_t w, bool is_signed, bool is_bool) {
+		got_name = false;
+		if (is_bool) {
+			bool b = false;
+			if (auto r = read_bool(b); !r) return r;
+			uv = b ? 1 : 0;
+			return {};
+		}
+		if (is_signed) {
+			switch (w) {
+			case 1: { int8_t t = 0; auto r = read_int(t); sv = t; return r; }
+			case 2: { int16_t t = 0; auto r = read_int(t); sv = t; return r; }
+			case 4: { int32_t t = 0; auto r = read_int(t); sv = t; return r; }
+			default: return read_int(sv);
+			}
+		}
+		switch (w) {
+		case 1: { uint8_t t = 0; auto r = read_int(t); uv = t; return r; }
+		case 2: { uint16_t t = 0; auto r = read_int(t); uv = t; return r; }
+		case 4: { uint32_t t = 0; auto r = read_int(t); uv = t; return r; }
+		default: return read_int(uv);
+		}
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_optional_dyn(bool& has, Fn&& read_val) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		if (auto r = read_bool(has); !r) return r;
+		if (!has) return {};
+		any_decoder sub(*this);
+		return read_val(sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_variant_dyn(size_t count, Fn&& read_alt) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		uint64_t idx = 0;
+		if (auto r = read_varint(idx); !r) return r;
+		if (idx >= count) return fail(errc::invalid_format, "variant index out of range");
+		any_decoder sub(*this);
+		return read_alt(static_cast<size_t>(idx), sub);
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_fixed_array_dyn(size_t count, Fn&& read_elem) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		any_decoder sub(*this);
+		for (size_t i = 0; i < count; ++i)
+			if (auto r = read_elem(i, sub); !r) return r;
+		return {};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_tuple_dyn(size_t count, Fn&& read_elem) {
+		return read_fixed_array_dyn(count, std::forward<Fn>(read_elem));
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_sequence_dyn(size_t elem_size, Fn&& push_elem) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		uint64_t len = 0;
+		if (auto r = read_varint(len); !r) return r;
+		if (auto r = consume_alloc_elements(len, elem_size); !r) return r;
+		any_decoder sub(*this);
+		for (uint64_t i = 0; i < len; ++i)
+			if (auto r = push_elem(sub); !r) return r;
+		return {};
+	}
+
+	template<typename SFn, typename KFn, typename VFn>
+	[[nodiscard]] status read_map_dyn(bool, size_t entry_size, SFn&&, KFn&& read_key, VFn&& read_val) {
+		return read_sequence_dyn(entry_size, [&](any_decoder& sub) -> status {
+			if (auto r = read_key(sub); !r) return r;
+			return read_val(sub);
+		});
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_struct_dyn(std::span<const std::string_view> names, std::span<const bool>, Fn&& read_field) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		any_decoder sub(*this);
+		for (size_t i = 0; i < names.size(); ++i)
+			if (auto r = read_field(i, sub); !r) return r;
+		return {};
+	}
+
+	template<typename Fn>
+	[[nodiscard]] status read_any(Fn&& on_any) {
+		if (auto r = enter_depth(); !r) return r;
+		SCOPE_EXIT([&] { --depth_; });
+		bool has = false;
+		if (auto r = read_bool(has); !r) return r;
+		if (!has) return {};
+		uint64_t hash = 0;
+		if (auto r = read_int(hash); !r) return r;
+		std::vector<std::byte> payload;
+		if (auto r = read_bytes(payload); !r) return r;
+		io::span_reader sr(payload);
+		binary_decoder<io::span_reader> inner(sr, remaining_alloc_, max_depth_ > depth_ ? max_depth_ - depth_ : 0);
+		any_decoder sub(inner);
+		if (auto r = on_any(std::string_view{}, hash, sub); !r)
+			return fail(r.error(), inner.last_error(r.error()).message);
+		if (sr.remaining() != 0)
+			return fail(errc::invalid_format, "trailing data in any payload");
+		return {};
 	}
 
 private:

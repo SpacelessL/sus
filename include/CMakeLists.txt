@@ -1,23 +1,34 @@
 add_library(sus
 	sus/internal/mpsc_queue.hpp
-	sus/arguments.hpp
-	sus/reflect.hpp
-	sus/misc.hpp
-	sus/benchmark.hpp
-	sus/platform.hpp
-	sus/io.hpp
-	sus/io.cpp
-	sus/console.hpp
-	sus/console.cpp
-	sus/table.hpp
-	sus/table.cpp
-	sus/logging.hpp
-	sus/logging.cpp
-	sus/crash.hpp
-	sus/crash.cpp
-	sus/debug.hpp
-	sus/debug.cpp
-	sus/enum.hpp
+	sus/core/macro.hpp
+	sus/core/reflect.hpp
+	sus/core/enum.hpp
+	sus/core/misc.hpp
+	sus/core/scope_guard.hpp
+	sus/core/any.hpp
+	sus/core/any.cpp
+	sus/platform/platform.hpp
+	sus/time/time.hpp
+	sus/time/time.cpp
+	sus/time/rate_limit.hpp
+	sus/time/stop_watch.hpp
+	sus/math/math.hpp
+	sus/math/random.hpp
+	sus/io/io.hpp
+	sus/io/io.cpp
+	sus/io/any_stream.hpp
+	sus/io/console.hpp
+	sus/io/console.cpp
+	sus/io/progress_bar.hpp
+	sus/io/progress_bar.cpp
+	sus/io/table.hpp
+	sus/io/table.cpp
+	sus/diag/debug.hpp
+	sus/diag/debug.cpp
+	sus/diag/logging.hpp
+	sus/diag/logging.cpp
+	sus/diag/crash.hpp
+	sus/diag/crash.cpp
 	sus/serialize.hpp
 	sus/serialize/core.hpp
 	sus/serialize/schema.hpp
@@ -26,20 +37,10 @@ add_library(sus
 	sus/serialize/text.hpp
 	sus/serialize/pipeline.hpp
 	sus/serialize/cli.hpp
-	sus/any.hpp
-	sus/any.cpp
-	sus/macro.hpp
-	sus/math.hpp
-	sus/random.hpp
-	sus/rate_limit.hpp
-	sus/scope_guard.hpp
-	sus/stop_watch.hpp
-	sus/time.hpp
-	sus/time.cpp
-	sus/progress_bar.hpp
-	sus/progress_bar.cpp
-	sus/test.hpp
-	sus/test.cpp
+	sus/serialize/arguments.hpp
+	sus/testing/benchmark.hpp
+	sus/testing/test.hpp
+	sus/testing/test.cpp
 	sus.hpp
 	sus.cpp
 )

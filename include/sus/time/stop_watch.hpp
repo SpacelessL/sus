@@ -4,7 +4,7 @@
 #include <optional>
 #include <chrono>
 
-#include "logging.hpp"
+#include "../diag/logging.hpp"
 #include "time.hpp"
 
 namespace spaceless {

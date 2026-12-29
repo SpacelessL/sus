@@ -17,8 +17,8 @@
 #include <variant>
 #include <vector>
 
-#include "macro.hpp"
-#include "reflect.hpp"
+#include "../core/macro.hpp"
+#include "../core/reflect.hpp"
 
 namespace spaceless {
 

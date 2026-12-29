@@ -11,6 +11,7 @@
 #include <variant>
 #include <vector>
 
+#include "../io/any_stream.hpp"
 #include "binary.hpp"
 #include "json.hpp"
 #include "text.hpp"

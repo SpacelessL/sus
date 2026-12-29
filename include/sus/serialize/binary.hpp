@@ -16,7 +16,7 @@
 #include <variant>
 #include <vector>
 
-#include "../scope_guard.hpp"
+#include "../core/scope_guard.hpp"
 #include "core.hpp"
 #include "schema.hpp"
 

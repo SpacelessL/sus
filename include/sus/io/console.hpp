@@ -13,9 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include "enum.hpp"
+#include "../core/enum.hpp"
 #include "io.hpp"
-#include "platform.hpp"
+#include "../platform/platform.hpp"
 
 namespace spaceless::console {
 

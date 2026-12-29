@@ -7,7 +7,7 @@
 #include <optional>
 #include <new>
 
-#include "../debug.hpp"
+#include "../diag/debug.hpp"
 
 namespace spaceless {
 

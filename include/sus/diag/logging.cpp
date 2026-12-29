@@ -6,8 +6,8 @@
 
 #include "logging.hpp"
 
-#include "stop_watch.hpp"
-#include "internal/mpsc_queue.hpp"
+#include "../time/stop_watch.hpp"
+#include "../internal/mpsc_queue.hpp"
 
 namespace spaceless {
 

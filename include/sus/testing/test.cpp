@@ -7,8 +7,8 @@
 #include <random>
 #include <thread>
 
-#include "logging.hpp"
-#include "table.hpp"
+#include "../diag/logging.hpp"
+#include "../io/table.hpp"
 
 namespace spaceless::ut {
 

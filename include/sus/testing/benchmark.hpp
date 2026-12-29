@@ -17,16 +17,16 @@
 #include <utility>
 #include <vector>
 
-#include "console.hpp"
-#include "debug.hpp"
-#include "io.hpp"
-#include "math.hpp"
-#include "reflect.hpp"
-#include "scope_guard.hpp"
-#include "serialize/json.hpp"
-#include "stop_watch.hpp"
-#include "table.hpp"
-#include "time.hpp"
+#include "../io/console.hpp"
+#include "../diag/debug.hpp"
+#include "../io/io.hpp"
+#include "../math/math.hpp"
+#include "../core/reflect.hpp"
+#include "../core/scope_guard.hpp"
+#include "../serialize/json.hpp"
+#include "../time/stop_watch.hpp"
+#include "../io/table.hpp"
+#include "../time/time.hpp"
 
 namespace spaceless::bench {
 

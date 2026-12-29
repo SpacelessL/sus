@@ -17,9 +17,9 @@
 #include <vector>
 
 #include "console.hpp"
-#include "debug.hpp"
+#include "../diag/debug.hpp"
 #include "io.hpp"
-#include "reflect.hpp"
+#include "../core/reflect.hpp"
 
 namespace spaceless {
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -14,10 +15,11 @@
 #include <utility>
 #include <vector>
 
-#include "debug.hpp"
-#include "io.hpp"
+#include "../diag/debug.hpp"
+#include "../serialize/core.hpp"
+#include "../serialize/schema.hpp"
+#include "../serialize/text.hpp"
 #include "reflect.hpp"
-#include "serialize.hpp"
 
 namespace spaceless {
 
@@ -72,30 +74,35 @@ struct any_factory {
 	std::string_view type_name;
 	uint64_t type_hash = 0;
 	size_t sbo_size = 0;
+	size_t sbo_align = alignof(void*);
 	const any_vtable* vtable = nullptr;
 	ser::status (*decode)(void* storage, size_t sbo_size, ser::any_decoder& dec) = nullptr;
 };
 
 bool register_any_factory(const any_factory& factory);
-std::optional<any_factory> find_any_factory(uint64_t type_hash, size_t sbo_size) noexcept;
-std::optional<any_factory> find_any_factory(std::string_view type_name, size_t sbo_size) noexcept;
+std::optional<any_factory> find_any_factory(uint64_t type_hash, size_t sbo_size, size_t sbo_align) noexcept;
+std::optional<any_factory> find_any_factory(std::string_view type_name, size_t sbo_size, size_t sbo_align) noexcept;
 
-consteval size_t effective_sbo_size(size_t requested) noexcept {
+consteval size_t effective_sbo_align(size_t requested) noexcept {
+	return requested < alignof(void*) ? alignof(void*) : requested;
+}
+
+consteval size_t effective_sbo_size(size_t requested, size_t align) noexcept {
 	if (requested == 0) return 0;
 	size_t min_buf = requested < sizeof(void*) ? sizeof(void*) : requested;
-	constexpr size_t A = alignof(std::max_align_t);
-	size_t total = ((min_buf + sizeof(void*) + A - 1) / A) * A;
+	size_t a = effective_sbo_align(align);
+	size_t total = ((min_buf + sizeof(void*) + a - 1) / a) * a;
 	return total - sizeof(void*);
 }
 
-template<typename T, size_t SboSize, bool Movable = true>
+template<typename T, size_t SboSize, size_t SboAlign, bool Movable = true>
 inline constexpr bool any_use_sbo_v = sizeof(T) <= SboSize
-	&& alignof(T) <= alignof(std::max_align_t)
+	&& alignof(T) <= SboAlign
 	&& (!Movable || std::is_nothrow_move_constructible_v<T>);
 
-template<typename T, size_t SboSize, bool Movable = true, typename... Args>
+template<typename T, size_t SboSize, size_t SboAlign, bool Movable = true, typename... Args>
 T* any_construct(void* storage, Args&&... args) {
-	if constexpr (any_use_sbo_v<T, SboSize, Movable>)
+	if constexpr (any_use_sbo_v<T, SboSize, SboAlign, Movable>)
 		return std::construct_at(reinterpret_cast<T*>(storage), std::forward<Args>(args)...);
 	else {
 		auto* p = new T(std::forward<Args>(args)...);
@@ -104,13 +111,13 @@ T* any_construct(void* storage, Args&&... args) {
 	}
 }
 
-template<typename T, size_t SboSize, bool Movable = true>
+template<typename T, size_t SboSize, size_t SboAlign, bool Movable = true>
 constexpr any_vtable make_base_vtable() noexcept {
 	any_vtable vt{};
 	vt.type_name = any_type_name<T>();
 	vt.type_hash = any_type_hash<T>();
 	vt.destroy = [](void* s) noexcept {
-		if constexpr (any_use_sbo_v<T, SboSize, Movable>)
+		if constexpr (any_use_sbo_v<T, SboSize, SboAlign, Movable>)
 			std::destroy_at(std::launder(reinterpret_cast<T*>(s)));
 		else {
 			auto** p = reinterpret_cast<T**>(s);
@@ -120,7 +127,7 @@ constexpr any_vtable make_base_vtable() noexcept {
 	};
 	if constexpr (Movable) {
 		vt.move = [](void* dst, void* src) noexcept {
-			if constexpr (any_use_sbo_v<T, SboSize, Movable>) {
+			if constexpr (any_use_sbo_v<T, SboSize, SboAlign, Movable>) {
 				auto* sp = std::launder(reinterpret_cast<T*>(src));
 				std::construct_at(reinterpret_cast<T*>(dst), std::move(*sp));
 				std::destroy_at(sp);
@@ -135,7 +142,7 @@ constexpr any_vtable make_base_vtable() noexcept {
 	}
 	if constexpr (std::is_copy_constructible_v<T>) {
 		vt.copy = [](void* dst, const void* src) {
-			if constexpr (any_use_sbo_v<T, SboSize, Movable>)
+			if constexpr (any_use_sbo_v<T, SboSize, SboAlign, Movable>)
 				std::construct_at(reinterpret_cast<T*>(dst), *std::launder(reinterpret_cast<const T*>(src)));
 			else
 				*reinterpret_cast<T**>(dst) = new T(**reinterpret_cast<const T* const*>(src));
@@ -147,7 +154,7 @@ constexpr any_vtable make_base_vtable() noexcept {
 		};
 	}
 	vt.ptr = [](void* s) noexcept -> void* {
-		if constexpr (any_use_sbo_v<T, SboSize, Movable>)
+		if constexpr (any_use_sbo_v<T, SboSize, SboAlign, Movable>)
 			return std::launder(reinterpret_cast<T*>(s));
 		else
 			return *reinterpret_cast<T**>(s);
@@ -404,16 +411,16 @@ const typename any_spec_types<std::remove_cvref_t<Spec>>::method_vtable* get_met
 	return &vt;
 }
 
-template<typename Spec, typename T, size_t SboSize>
+template<typename Spec, typename T, size_t SboSize, size_t SboAlign>
 const any_vtable_for_t<Spec>* get_any_vtable() noexcept {
 	constexpr bool movable = std::is_move_constructible_v<Spec>;
 	if constexpr (!has_spec_methods_v<Spec>) {
-		static constexpr any_vtable vt = make_base_vtable<T, SboSize, movable>();
+		static constexpr any_vtable vt = make_base_vtable<T, SboSize, SboAlign, movable>();
 		return &vt;
 	}
 	else {
 		static constexpr any_spec_vtable<Spec> vt{
-			make_base_vtable<T, SboSize, movable>(),
+			make_base_vtable<T, SboSize, SboAlign, movable>(),
 			make_method_vtable<Spec, T>(),
 		};
 		return &vt;
@@ -456,7 +463,7 @@ auto make_proxy_holder(PtrT obj, const typename any_spec_types<Spec>::method_vta
 	}(std::make_index_sequence<G>{}) };
 }
 
-template<typename T, size_t SboSize>
+template<typename T, size_t SboSize, size_t SboAlign>
 struct any_registrar {
 	static inline const bool registered = [] {
 		if constexpr (AnySerializable<T>) {
@@ -464,11 +471,12 @@ struct any_registrar {
 				.type_name = any_type_name<T>(),
 				.type_hash = any_type_hash<T>(),
 				.sbo_size = SboSize,
-				.vtable = get_any_vtable<copyable, T, SboSize>(),
+				.sbo_align = SboAlign,
+				.vtable = get_any_vtable<copyable, T, SboSize, SboAlign>(),
 				.decode = [](void* storage, size_t, ser::any_decoder& dec) -> ser::status {
 					T val{};
 					if (auto res = ser::deserialize(dec, val); !res) return res;
-					any_construct<T, SboSize>(storage, std::move(val));
+					any_construct<T, SboSize, SboAlign>(storage, std::move(val));
 					return {};
 				},
 			};
@@ -484,15 +492,17 @@ struct any_registrar {
 template<typename T, typename Spec>
 concept Models = detail::models_spec<T, Spec>();
 
-template<typename Spec = copyable, size_t SboSize = 32>
+template<typename Spec = copyable, size_t SboSize = 32, size_t SboAlign = alignof(void*)>
 class any {
 	static_assert(!std::is_const_v<Spec>, "owning any<Spec> cannot be const-qualified; use const any<Spec> or any<const Spec&>");
 	static_assert(!std::is_rvalue_reference_v<Spec>, "any<Spec&&> is not supported");
+	static_assert(std::has_single_bit(detail::effective_sbo_align(SboAlign)), "SboAlign must be a power of two");
 	using vt_t = detail::any_vtable_for_t<Spec>;
-	friend struct ser::codec<any<Spec, SboSize>>;
+	friend struct ser::codec<any<Spec, SboSize, SboAlign>>;
 
 public:
-	static constexpr size_t sbo_size = detail::effective_sbo_size(SboSize);
+	static constexpr size_t sbo_align = detail::effective_sbo_align(SboAlign);
+	static constexpr size_t sbo_size = detail::effective_sbo_size(SboSize, sbo_align);
 	static constexpr bool is_copyable = std::is_copy_constructible_v<Spec>;
 	static constexpr bool is_movable = std::is_move_constructible_v<Spec>;
 	static constexpr bool has_spec = detail::has_spec_methods_v<Spec>;
@@ -566,9 +576,9 @@ public:
 		using U = std::decay_t<T>;
 		reset();
 		if constexpr (!has_spec && is_movable)
-			(void)&detail::any_registrar<U, sbo_size>::registered;
-		U* p = detail::any_construct<U, sbo_size, is_movable>(storage_, std::forward<Args>(args)...);
-		vtable_ = detail::get_any_vtable<Spec, U, sbo_size>();
+			(void)&detail::any_registrar<U, sbo_size, sbo_align>::registered;
+		U* p = detail::any_construct<U, sbo_size, sbo_align, is_movable>(storage_, std::forward<Args>(args)...);
+		vtable_ = detail::get_any_vtable<Spec, U, sbo_size, sbo_align>();
 		return *p;
 	}
 
@@ -649,19 +659,19 @@ private:
 	[[nodiscard]] void* raw_storage() noexcept { return storage_; }
 	void adopt(const vt_t* vt) noexcept { vtable_ = vt; }
 
-	alignas(std::max_align_t) std::byte storage_[sbo_size < sizeof(void*) ? sizeof(void*) : sbo_size]{};
+	alignas(sbo_align) std::byte storage_[sbo_size < sizeof(void*) ? sizeof(void*) : sbo_size]{};
 	const vt_t* vtable_ = nullptr;
 };
 
-template<typename Spec, size_t SboSize>
-class any<Spec&, SboSize> {
+template<typename Spec, size_t SboSize, size_t SboAlign>
+class any<Spec&, SboSize, SboAlign> {
 	static_assert(detail::has_spec_methods_v<Spec>, "any<Spec&> requires a Spec with at least one method");
 	using plain_spec_t = std::remove_const_t<Spec>;
 	using vt_t = typename detail::any_spec_types<plain_spec_t>::method_vtable;
 	static constexpr bool is_const_spec = std::is_const_v<Spec>;
 	using ptr_t = std::conditional_t<is_const_spec, const void*, void*>;
 
-	template<typename, size_t> friend class any;
+	template<typename, size_t, size_t> friend class any;
 
 	any(ptr_t obj, const vt_t* vt) noexcept : obj_(obj), vt_(vt) {}
 
@@ -671,7 +681,7 @@ public:
 	any(const any&) noexcept = default;
 	any& operator = (const any&) noexcept = default;
 
-	any(const any<plain_spec_t&, SboSize>& mut_ref) noexcept requires is_const_spec
+	any(const any<plain_spec_t&, SboSize, SboAlign>& mut_ref) noexcept requires is_const_spec
 		: obj_(mut_ref.obj_), vt_(mut_ref.vt_) {}
 
 	template<typename T>
@@ -681,7 +691,7 @@ public:
 	template<typename T>
 	requires (is_const_spec
 		&& !std::same_as<std::remove_cvref_t<T>, any>
-		&& !std::same_as<std::remove_cvref_t<T>, any<plain_spec_t&, SboSize>>
+		&& !std::same_as<std::remove_cvref_t<T>, any<plain_spec_t&, SboSize, SboAlign>>
 		&& Models<T, Spec>)
 	any(const T& obj) noexcept : obj_(&obj), vt_(detail::get_method_vtable<Spec, T>()) {}
 
@@ -698,17 +708,18 @@ private:
 	const vt_t* vt_ = nullptr;
 };
 
-template<typename T, size_t SboSize = 32>
+template<typename T, size_t SboSize = 32, size_t SboAlign = alignof(void*)>
 inline void register_any_type() noexcept {
-	(void)&detail::any_registrar<std::decay_t<T>, detail::effective_sbo_size(SboSize)>::registered;
+	constexpr size_t a = detail::effective_sbo_align(SboAlign);
+	(void)&detail::any_registrar<std::decay_t<T>, detail::effective_sbo_size(SboSize, a), a>::registered;
 }
 
 namespace ser {
 
-template<typename Spec, size_t SboSize>
+template<typename Spec, size_t SboSize, size_t SboAlign>
 requires (!std::is_reference_v<Spec>)
-struct codec<any<Spec, SboSize>> {
-	using A = any<Spec, SboSize>;
+struct codec<any<Spec, SboSize, SboAlign>> {
+	using A = any<Spec, SboSize, SboAlign>;
 	static constexpr type_kind schema_kind = type_kind::any_;
 
 	template<typename Enc>
@@ -728,8 +739,8 @@ struct codec<any<Spec, SboSize>> {
 		a.reset();
 		auto r = dec.read_any([&](std::string_view type_name, uint64_t type_hash, any_decoder& sub) -> status {
 			auto f = !type_name.empty()
-				? spaceless::detail::find_any_factory(type_name, A::sbo_size)
-				: spaceless::detail::find_any_factory(type_hash, A::sbo_size);
+				? spaceless::detail::find_any_factory(type_name, A::sbo_size, A::sbo_align)
+				: spaceless::detail::find_any_factory(type_hash, A::sbo_size, A::sbo_align);
 			if (!f || !f->decode)
 				return std::unexpected(errc::unknown_type);
 			if constexpr (A::is_copyable)
@@ -750,11 +761,11 @@ struct codec<any<Spec, SboSize>> {
 }
 }
 
-template<typename Spec, size_t SboSize>
+template<typename Spec, size_t SboSize, size_t SboAlign>
 requires (!std::is_reference_v<Spec>)
-struct std::formatter<spaceless::any<Spec, SboSize>> : spaceless::ser::detail::pretty_formatter_base {
+struct std::formatter<spaceless::any<Spec, SboSize, SboAlign>> : spaceless::ser::detail::pretty_formatter_base {
 	template<class FmtContext>
-	auto format(const spaceless::any<Spec, SboSize>& a, FmtContext& ctx) const {
+	auto format(const spaceless::any<Spec, SboSize, SboAlign>& a, FmtContext& ctx) const {
 		spaceless::ser::text_options opt{};
 		opt.pretty = pretty;
 		spaceless::ser::detail::out_iter_writer w(ctx.out());

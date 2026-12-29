@@ -17,14 +17,14 @@
 #include <vector>
 
 #include "benchmark.hpp"
-#include "console.hpp"
-#include "debug.hpp"
-#include "progress_bar.hpp"
-#include "reflect.hpp"
-#include "scope_guard.hpp"
-#include "serialize/cli.hpp"
-#include "serialize/json.hpp"
-#include "time.hpp"
+#include "../io/console.hpp"
+#include "../diag/debug.hpp"
+#include "../io/progress_bar.hpp"
+#include "../core/reflect.hpp"
+#include "../core/scope_guard.hpp"
+#include "../serialize/cli.hpp"
+#include "../serialize/json.hpp"
+#include "../time/time.hpp"
 
 namespace spaceless::ut {
 

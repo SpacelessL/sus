@@ -8,7 +8,7 @@
 #include <cmath>
 #include <algorithm>
 
-#include "debug.hpp"
+#include "../diag/debug.hpp"
 #include "time.hpp"
 
 namespace spaceless {

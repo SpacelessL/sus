@@ -15,9 +15,9 @@
 #include <vector>
 
 #include "console.hpp"
-#include "logging.hpp"
-#include "stop_watch.hpp"
-#include "time.hpp"
+#include "../diag/logging.hpp"
+#include "../time/stop_watch.hpp"
+#include "../time/time.hpp"
 
 namespace spaceless {
 

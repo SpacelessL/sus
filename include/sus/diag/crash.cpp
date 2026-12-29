@@ -8,8 +8,8 @@
 #include <stacktrace>
 
 #include "logging.hpp"
-#include "platform.hpp"
-#include "time.hpp"
+#include "../platform/platform.hpp"
+#include "../time/time.hpp"
 
 namespace spaceless {
 

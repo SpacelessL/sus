@@ -21,9 +21,9 @@
 #include <variant>
 #include <vector>
 
-#include "../enum.hpp"
-#include "../io.hpp"
-#include "../reflect.hpp"
+#include "../core/enum.hpp"
+#include "../io/io.hpp"
+#include "../core/reflect.hpp"
 
 namespace spaceless::ser {
 

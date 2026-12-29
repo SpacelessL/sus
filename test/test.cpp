@@ -1,5 +1,5 @@
 #include "sus.hpp"
-#include "sus/test.hpp"
+#include "sus/testing/test.hpp"
 #include "sus/internal/mpsc_queue.hpp"
 
 #include <array>
@@ -889,9 +889,14 @@ struct SimpleWriterSpec : move_only {
 struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_bench_tests> {
 	void test_any_spec_and_refs() {
 		static_assert(std::is_copy_constructible_v<spaceless::any<>>);
+		static_assert(alignof(spaceless::any<>) == alignof(void*));
 		static_assert(sizeof(spaceless::any<>) == spaceless::any<>::sbo_size + sizeof(void*));
 		static_assert(sizeof(spaceless::any<copyable, 0>) == 2 * sizeof(void*));
 		static_assert(sizeof(spaceless::any<ReadWriteSpec&>) == 2 * sizeof(void*));
+		static_assert(sizeof(io::writer_ref) == 2 * sizeof(void*));
+		static_assert(sizeof(io::reader_ref) == 2 * sizeof(void*));
+		static_assert(alignof(spaceless::any<copyable, 32, 16>) == 16);
+		static_assert(sizeof(spaceless::any<copyable, 32, 16>) == spaceless::any<copyable, 32, 16>::sbo_size + sizeof(void*));
 		static_assert(!std::is_copy_constructible_v<spaceless::any<move_only>>);
 		static_assert(std::is_move_constructible_v<spaceless::any<move_only>>);
 		static_assert(!std::is_copy_constructible_v<spaceless::any<immovable>>);

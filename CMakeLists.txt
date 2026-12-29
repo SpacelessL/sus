@@ -30,7 +30,6 @@ if(SUS_INSTALL)
 	install(DIRECTORY include/sus
 		DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 		FILES_MATCHING PATTERN "*.hpp"
-		PATTERN "platform" EXCLUDE
 	)
 
 	install(EXPORT susTargets

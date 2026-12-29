@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-#include "enum.hpp"
+#include "../core/enum.hpp"
 
 namespace spaceless {
 

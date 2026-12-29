@@ -1,5 +1,5 @@
 #include "time.hpp"
-#include "platform.hpp"
+#include "../platform/platform.hpp"
 
 #include <cmath>
 #include <format>

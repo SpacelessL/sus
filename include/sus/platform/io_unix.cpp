@@ -1,4 +1,4 @@
-#include "../platform.hpp"
+#include "platform.hpp"
 
 #include <cerrno>
 #include <cstdlib>

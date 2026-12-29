@@ -16,12 +16,12 @@
 #include <ctime>
 
 #include "debug.hpp"
-#include "rate_limit.hpp"
-#include "scope_guard.hpp"
-#include "enum.hpp"
-#include "time.hpp"
-#include "io.hpp"
-#include "console.hpp"
+#include "../time/rate_limit.hpp"
+#include "../core/scope_guard.hpp"
+#include "../core/enum.hpp"
+#include "../time/time.hpp"
+#include "../io/any_stream.hpp"
+#include "../io/console.hpp"
 
 namespace spaceless {
 

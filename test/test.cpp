@@ -844,6 +844,19 @@ struct ReadWriteSpec : ReadSpec {
 };
 
 struct MoveOnlyReadWriteSpec : move_only, ReadWriteSpec {};
+struct ImmovableReadWriteSpec : immovable, ReadWriteSpec {};
+
+struct PinnedBox {
+	int v = 0;
+	explicit PinnedBox(int init) : v(init) {}
+	PinnedBox(const PinnedBox&) = delete;
+	PinnedBox(PinnedBox&&) = delete;
+	PinnedBox& operator = (const PinnedBox&) = delete;
+	PinnedBox& operator = (PinnedBox&&) = delete;
+	int value() const noexcept { return v; }
+	void put(int x) { v += x; }
+	void put(std::string_view s) { v += static_cast<int>(s.size()); }
+};
 
 struct SmallBox {
 	int v = 0;
@@ -880,6 +893,11 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		static_assert(sizeof(spaceless::any<copyable, 0>) == 2 * sizeof(void*));
 		static_assert(sizeof(spaceless::any<ReadWriteSpec&>) == 2 * sizeof(void*));
 		static_assert(!std::is_copy_constructible_v<spaceless::any<move_only>>);
+		static_assert(std::is_move_constructible_v<spaceless::any<move_only>>);
+		static_assert(!std::is_copy_constructible_v<spaceless::any<immovable>>);
+		static_assert(!std::is_move_constructible_v<spaceless::any<immovable>>);
+		static_assert(!std::is_move_assignable_v<spaceless::any<immovable>>);
+		static_assert(!std::is_move_constructible_v<spaceless::any<ImmovableReadWriteSpec>>);
 		static_assert(std::is_copy_constructible_v<spaceless::any<ReadWriteSpec>>);
 		static_assert(!std::is_copy_constructible_v<spaceless::any<MoveOnlyReadWriteSpec>>);
 		static_assert(Models<SmallBox, ReadWriteSpec>);
@@ -947,6 +965,25 @@ struct [[=ut::tag("reflect")]] reflect_ut_bench_tests : ut::suite<reflect_ut_ben
 		ASSERT(w->write(io::as_bytes("world")).has_value());
 		ASSERT(w->flush().has_value());
 		ASSERT(sw.str() == "hello world");
+
+		spaceless::any<ImmovableReadWriteSpec> pinned(std::in_place_type<PinnedBox>, 100);
+		ASSERT(pinned.has_value());
+		ASSERT(pinned.raw_ptr() >= static_cast<const void*>(&pinned)
+			&& pinned.raw_ptr() < static_cast<const void*>(&pinned + 1));
+		pinned->put(20);
+		pinned->put("abc");
+		ASSERT(pinned->value() == 123);
+		spaceless::any<const ImmovableReadWriteSpec&> cpinned = pinned;
+		ASSERT(cpinned->value() == 123);
+
+		spaceless::any<immovable> imm(std::in_place_type<PinnedBox>, 7);
+		ASSERT(imm.as<PinnedBox>().v == 7);
+
+		spaceless::any<move_only> heap_pinned;
+		heap_pinned.emplace<PinnedBox>(42);
+		spaceless::any<move_only> moved_pinned = std::move(heap_pinned);
+		ASSERT(!heap_pinned.has_value());
+		ASSERT(moved_pinned.as<PinnedBox>().v == 42);
 	}
 	void test_reflect_utilities_and_cli_inheritance() {
 		static_assert(reflect::is_specialization_of<std::optional<int>, ^^std::optional>());

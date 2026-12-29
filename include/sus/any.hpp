@@ -31,6 +31,14 @@ struct move_only {
 	move_only& operator = (move_only&&) = default;
 };
 
+struct immovable {
+	immovable() = default;
+	immovable(const immovable&) = delete;
+	immovable(immovable&&) = delete;
+	immovable& operator = (const immovable&) = delete;
+	immovable& operator = (immovable&&) = delete;
+};
+
 namespace detail {
 
 template<typename T>
@@ -80,14 +88,14 @@ consteval size_t effective_sbo_size(size_t requested) noexcept {
 	return total - sizeof(void*);
 }
 
-template<typename T, size_t SboSize>
+template<typename T, size_t SboSize, bool Movable = true>
 inline constexpr bool any_use_sbo_v = sizeof(T) <= SboSize
 	&& alignof(T) <= alignof(std::max_align_t)
-	&& std::is_nothrow_move_constructible_v<T>;
+	&& (!Movable || std::is_nothrow_move_constructible_v<T>);
 
-template<typename T, size_t SboSize, typename... Args>
+template<typename T, size_t SboSize, bool Movable = true, typename... Args>
 T* any_construct(void* storage, Args&&... args) {
-	if constexpr (any_use_sbo_v<T, SboSize>)
+	if constexpr (any_use_sbo_v<T, SboSize, Movable>)
 		return std::construct_at(reinterpret_cast<T*>(storage), std::forward<Args>(args)...);
 	else {
 		auto* p = new T(std::forward<Args>(args)...);
@@ -96,13 +104,13 @@ T* any_construct(void* storage, Args&&... args) {
 	}
 }
 
-template<typename T, size_t SboSize>
+template<typename T, size_t SboSize, bool Movable = true>
 constexpr any_vtable make_base_vtable() noexcept {
 	any_vtable vt{};
 	vt.type_name = any_type_name<T>();
 	vt.type_hash = any_type_hash<T>();
 	vt.destroy = [](void* s) noexcept {
-		if constexpr (any_use_sbo_v<T, SboSize>)
+		if constexpr (any_use_sbo_v<T, SboSize, Movable>)
 			std::destroy_at(std::launder(reinterpret_cast<T*>(s)));
 		else {
 			auto** p = reinterpret_cast<T**>(s);
@@ -110,22 +118,24 @@ constexpr any_vtable make_base_vtable() noexcept {
 			*p = nullptr;
 		}
 	};
-	vt.move = [](void* dst, void* src) noexcept {
-		if constexpr (any_use_sbo_v<T, SboSize>) {
-			auto* sp = std::launder(reinterpret_cast<T*>(src));
-			std::construct_at(reinterpret_cast<T*>(dst), std::move(*sp));
-			std::destroy_at(sp);
-		}
-		else {
-			auto** dp = reinterpret_cast<T**>(dst);
-			auto** sp = reinterpret_cast<T**>(src);
-			*dp = *sp;
-			*sp = nullptr;
-		}
-	};
+	if constexpr (Movable) {
+		vt.move = [](void* dst, void* src) noexcept {
+			if constexpr (any_use_sbo_v<T, SboSize, Movable>) {
+				auto* sp = std::launder(reinterpret_cast<T*>(src));
+				std::construct_at(reinterpret_cast<T*>(dst), std::move(*sp));
+				std::destroy_at(sp);
+			}
+			else {
+				auto** dp = reinterpret_cast<T**>(dst);
+				auto** sp = reinterpret_cast<T**>(src);
+				*dp = *sp;
+				*sp = nullptr;
+			}
+		};
+	}
 	if constexpr (std::is_copy_constructible_v<T>) {
 		vt.copy = [](void* dst, const void* src) {
-			if constexpr (any_use_sbo_v<T, SboSize>)
+			if constexpr (any_use_sbo_v<T, SboSize, Movable>)
 				std::construct_at(reinterpret_cast<T*>(dst), *std::launder(reinterpret_cast<const T*>(src)));
 			else
 				*reinterpret_cast<T**>(dst) = new T(**reinterpret_cast<const T* const*>(src));
@@ -137,7 +147,7 @@ constexpr any_vtable make_base_vtable() noexcept {
 		};
 	}
 	vt.ptr = [](void* s) noexcept -> void* {
-		if constexpr (any_use_sbo_v<T, SboSize>)
+		if constexpr (any_use_sbo_v<T, SboSize, Movable>)
 			return std::launder(reinterpret_cast<T*>(s));
 		else
 			return *reinterpret_cast<T**>(s);
@@ -396,13 +406,14 @@ const typename any_spec_types<std::remove_cvref_t<Spec>>::method_vtable* get_met
 
 template<typename Spec, typename T, size_t SboSize>
 const any_vtable_for_t<Spec>* get_any_vtable() noexcept {
+	constexpr bool movable = std::is_move_constructible_v<Spec>;
 	if constexpr (!has_spec_methods_v<Spec>) {
-		static constexpr any_vtable vt = make_base_vtable<T, SboSize>();
+		static constexpr any_vtable vt = make_base_vtable<T, SboSize, movable>();
 		return &vt;
 	}
 	else {
 		static constexpr any_spec_vtable<Spec> vt{
-			make_base_vtable<T, SboSize>(),
+			make_base_vtable<T, SboSize, movable>(),
 			make_method_vtable<Spec, T>(),
 		};
 		return &vt;
@@ -483,6 +494,7 @@ class any {
 public:
 	static constexpr size_t sbo_size = detail::effective_sbo_size(SboSize);
 	static constexpr bool is_copyable = std::is_copy_constructible_v<Spec>;
+	static constexpr bool is_movable = std::is_move_constructible_v<Spec>;
 	static constexpr bool has_spec = detail::has_spec_methods_v<Spec>;
 
 	any() noexcept = default;
@@ -504,14 +516,14 @@ public:
 		return *this;
 	}
 
-	any(any&& rhs) noexcept {
+	any(any&& rhs) noexcept requires is_movable {
 		if (rhs.vtable_) {
 			rhs.vtable_->move(storage_, rhs.storage_);
 			vtable_ = std::exchange(rhs.vtable_, nullptr);
 		}
 	}
 
-	any& operator = (any&& rhs) noexcept {
+	any& operator = (any&& rhs) noexcept requires is_movable {
 		if (this != &rhs) {
 			reset();
 			if (rhs.vtable_) {
@@ -522,14 +534,26 @@ public:
 		return *this;
 	}
 
-	template<typename T, typename U = std::decay_t<T>>
-	requires (!std::same_as<U, any> && !std::same_as<U, std::nullptr_t>
-		&& (!is_copyable || std::is_copy_constructible_v<U>) && Models<U, Spec>)
-	any(T&& value) { emplace<U>(std::forward<T>(value)); }
+	template<typename T, typename... Args>
+	requires ((!is_copyable || std::is_copy_constructible_v<std::decay_t<T>>)
+		&& std::constructible_from<std::decay_t<T>, Args...>
+		&& Models<std::decay_t<T>, Spec>)
+	explicit any(std::in_place_type_t<T>, Args&&... args) {
+		emplace<T>(std::forward<Args>(args)...);
+	}
 
 	template<typename T, typename U = std::decay_t<T>>
 	requires (!std::same_as<U, any> && !std::same_as<U, std::nullptr_t>
-		&& (!is_copyable || std::is_copy_constructible_v<U>) && Models<U, Spec>)
+		&& (!is_copyable || std::is_copy_constructible_v<U>)
+		&& std::constructible_from<U, T&&>
+		&& Models<U, Spec>)
+	any(T&& value) { emplace<U>(std::forward<T>(value)); }
+
+	template<typename T, typename U = std::decay_t<T>>
+	requires (is_movable && !std::same_as<U, any> && !std::same_as<U, std::nullptr_t>
+		&& (!is_copyable || std::is_copy_constructible_v<U>)
+		&& std::constructible_from<U, T&&>
+		&& Models<U, Spec>)
 	any& operator = (T&& value) {
 		any tmp(std::forward<T>(value));
 		*this = std::move(tmp);
@@ -541,9 +565,9 @@ public:
 	std::decay_t<T>& emplace(Args&&... args) {
 		using U = std::decay_t<T>;
 		reset();
-		if constexpr (!has_spec)
+		if constexpr (!has_spec && is_movable)
 			(void)&detail::any_registrar<U, sbo_size>::registered;
-		U* p = detail::any_construct<U, sbo_size>(storage_, std::forward<Args>(args)...);
+		U* p = detail::any_construct<U, sbo_size, is_movable>(storage_, std::forward<Args>(args)...);
 		vtable_ = detail::get_any_vtable<Spec, U, sbo_size>();
 		return *p;
 	}
@@ -589,6 +613,7 @@ public:
 	}
 
 	template<typename T>
+	requires std::is_move_constructible_v<T>
 	[[nodiscard]] T take() {
 		T out = std::move(as<T>());
 		reset();
@@ -698,7 +723,7 @@ struct codec<any<Spec, SboSize>> {
 	}
 
 	template<typename Dec>
-	requires (!A::has_spec)
+	requires (!A::has_spec && A::is_movable)
 	static status deserialize(Dec& dec, A& a) {
 		a.reset();
 		auto r = dec.read_any([&](std::string_view type_name, uint64_t type_hash, any_decoder& sub) -> status {

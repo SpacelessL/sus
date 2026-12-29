@@ -97,8 +97,8 @@ auto parsed = enum_from_string<Perm>("read|exec");
 
 ### Type-Erased `any<Spec>` (`sus/any.hpp`)
 One unified P2996 type-erased template covering value erasure, interface erasure (`std::meta::define_aggregate`), move-only ownership, and non-owning views:
-- `any<>` / `any<move_only>`: SBO value erasure with cross-TU P2996 `type_id` and format-agnostic serialization (`ser::any_encoder` / `ser::any_decoder`).
-- `any<Spec>`: Owning SBO interface erasure — copyable iff `Spec` is copy-constructible (inherit `move_only` or `= delete` copy ctor for move-only).
+- `any<>` / `any<move_only>` / `any<immovable>`: SBO value erasure (immovable types live inline in SBO with zero heap allocation via `std::in_place_type<T>` or `emplace<T>()`).
+- `any<Spec>`: Owning SBO interface erasure — copyability and movability come directly from `Spec` (inherit `move_only` / `immovable` or `= delete` special members).
 - `any<Spec&>` / `any<const Spec&>`: 16-byte non-owning view (`const Spec&` exposes only `const` methods).
 
 ```cpp
